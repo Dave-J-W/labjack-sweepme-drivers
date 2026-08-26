@@ -29,10 +29,10 @@
 # Type: Logger
 # Device: Labjack T-series
 
-import imp
 import os
 
 # adding the libs folder to path is needed so that the BaseClass can find the labjack ljm package
+from pysweepme import load_source
 from pysweepme.FolderManager import addFolderToPATH
 addFolderToPATH()
 
@@ -41,10 +41,10 @@ driver_name = os.path.basename(main_path)
 
 # We assign a module name that depends on the driver name to make sure each driver imports its own version
 # of the Base class as this reduces friction when SweepMe! labjack drivers use different versions of the base class.
-Labjack_T_Series_BaseClass = imp.load_source(driver_name + ".BaseClass",
-                                             main_path + os.sep + "Labjack_T_Series_BaseClass.py")
+Labjack_T_Series_BaseClass = load_source(driver_name + ".BaseClass",
+                                         main_path + os.sep + "Labjack_T_Series_BaseClass.py")
 
-html_docu = imp.load_source(driver_name + ".html_docu", main_path + os.sep + "html_docu.py")
+html_docu = load_source(driver_name + ".html_docu", main_path + os.sep + "html_docu.py")
 
 import numpy as np
 
@@ -232,17 +232,3 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         """
         """
         return list(self.results)
-    
-    
-    
-    def configure_counter(self):
-        # CIOxxx not accepted by counter & EF pin set commands. Translate
-        translation = Labjack_T_Series_BaseClass.ljm_constants.EF_DIO_NAMES[self.dev_type]  # CIO-->DIO
-        # print('counter pins print', self.counter_pins)
-        # print('counter pins print labjack namespace', self.labjack.counter_pins)
-        self.counter_pins = [
-            pin if pin not in translation else translation[pin] for pin in self.counter_pins
-        ]
-        self.set_pins_to_hs_counter(self.counter_pins, override_clock=self.override_clock)
-
-
