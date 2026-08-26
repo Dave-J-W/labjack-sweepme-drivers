@@ -35,6 +35,34 @@ PY39="$HOME/AppData/Local/anaconda3/envs/LSS_reader/python.exe"
 
 On Windows the venv interpreter is `Scripts/python.exe`, **not** `bin/python`.
 
+In Git Bash `/tmp` resolves to `C:/Users/<you>/AppData/Local/Temp`, so it is a
+real writable directory and survives between sessions. Check before rebuilding:
+
+```bash
+/tmp/venv156/Scripts/python.exe -c "import pysweepme, numpy, sys; print(sys.version.split()[0], pysweepme.__version__, numpy.__version__)"
+```
+
+`3.9.23 1.5.6.17 2.0.2` means it is good and the build step above can be skipped.
+
+### If you are Claude Code, you will build a second one
+
+The harness directs temp files to a session scratchpad instead of `/tmp`:
+
+```
+C:/Users/<you>/AppData/Local/Temp/claude/<project-slug>/<session-uuid>/scratchpad
+```
+
+so an agent following its own instructions ends up with `<scratchpad>/venv156`
+alongside the `/tmp` one. Both work; they are byte-for-byte the same install.
+Two things to know:
+
+- **The `<session-uuid>` changes every session, so never copy a scratchpad path
+  into a file.** Derive it from the scratchpad path the harness gives you, or
+  just use `/tmp/venv156` and skip the duplicate — it is the shared one, and
+  it is what the run-all block below expects.
+- Check `/tmp/venv156` first. Building a venv and installing pysweepme takes a
+  few minutes for nothing if one already exists.
+
 Version choice matters:
 
 - **1.5.6.17** is the newest 1.5.6-line release on PyPI, and `run.ini` records
