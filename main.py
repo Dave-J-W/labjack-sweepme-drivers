@@ -26,7 +26,7 @@
 # SOFTWARE.
 
 # SweepMe! device class
-# Type: Switch
+# Type: Logger
 # Device: Labjack T-series
 
 import imp
@@ -50,7 +50,7 @@ import numpy as np
 
 
 class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
-    """The class that will be used by the switch module to control the instrument.
+    """The class that will be used by the logger module to control the instrument.
         Only semantic functions are called by SweepMe!"""
 
     description = html_docu.html_driver_descript
