@@ -100,6 +100,13 @@ SCOPE_OPTIONS = {
 
 CABLE_OPTIONS = ["short_jumper", "production"]
 
+# Streamable timer registers and STREAM_DATA_CAPTURE_16 were added in T7 firmware
+# 1.0071, so the whole gating scheme depends on it. The command-response driver
+# this replaces never streamed, so this requirement was never exercised before --
+# worth checking rather than discovering as mysteriously wrong counts.
+FIRMWARE_MIN_STREAM_TIMERS = 1.0071
+FIRMWARE_RECOMMENDED = 1.0283
+
 
 class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
     """ the Class that will be used by the logger module to control the instrument.
@@ -239,6 +246,8 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         """Refuse configurations that cannot produce trustworthy data."""
         spec = self.channel_spec
 
+        self._check_firmware()
+
         if spec.get("t7_input_ok") is False:
             problems = "; ".join(spec.get("t7_input_problems", []))
             msg = (f"Front end {spec.get('frontend')} cannot drive a T7 counter input "
@@ -265,6 +274,8 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         """
         spec = self.channel_spec
         scans_per_gate = max(1, int(round(self.gate_s * self.scan_rate_hz)))
+
+        self._set_counter_pin_to_input(spec["counter_dio"])
 
         self.stream = t7_stream.StreamCounter(
             ljm=Labjack_T_Series_BaseClass.ljm,
@@ -407,6 +418,8 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
             scans_per_read=max(1, int(round(self.gate_s * self.scan_rate_hz))),
         )
         try:
+            # the PWM drives this pin, so it has to be an input here too
+            self._set_counter_pin_to_input(counter_dio)
             counter.configure_counter()
             counter.configure_stream()
             counter.start()
@@ -448,6 +461,45 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         summary = self._summarise_selftest(results, path)
         self._notify(summary)
         return summary
+
+    def _set_counter_pin_to_input(self, counter_dio):
+        """Force the counter pin to input before its EF is enabled.
+
+        The command-response driver this replaces did exactly this, through the
+        base class, and it worked on this hardware -- so it stays. A pin left as
+        an output by some earlier driver would otherwise not see the detector.
+
+        set_digital_IO() masks every other channel with DIO_INHIBIT, so this
+        cannot disturb anything else on the device.
+        """
+        self.set_digital_IO(pins_names_inputs=["DIO%d" % counter_dio],
+                            pin_names_high=[], pin_names_low=[])
+
+    def _check_firmware(self):
+        """Refuse a firmware too old to stream the timer registers.
+
+        connect() already reads FIRMWARE_VERSION into self.infos, so this costs
+        nothing. It matters because the gate depends on CORE_TIMER arriving
+        through the scan list, which older firmware cannot do -- and the
+        symptom would be wrong counts rather than an error.
+        """
+        infos = getattr(self, "infos", None) or {}
+        version = infos.get("FIRMWARE_VERSION")
+        if version is None:
+            return None                     # nothing read; do not invent a verdict
+        version = float(version)
+        if version < FIRMWARE_MIN_STREAM_TIMERS:
+            msg = (f"T7 firmware {version:.4f} cannot stream CORE_TIMER or "
+                   f"STREAM_DATA_CAPTURE_16; {FIRMWARE_MIN_STREAM_TIMERS:.4f} is the "
+                   "minimum and this driver's gate depends on both. Update the "
+                   "firmware, or use a command-response driver.")
+            raise ValueError(msg)
+        if version < FIRMWARE_RECOMMENDED:
+            self._notify(
+                f"{self.shortname}: T7 firmware {version:.4f} can stream the timer "
+                f"registers, but {FIRMWARE_RECOMMENDED:.4f} or newer is recommended."
+            )
+        return version
 
     def _notify(self, msg):
         """Tell the user something, whether or not there is a SweepMe! around.

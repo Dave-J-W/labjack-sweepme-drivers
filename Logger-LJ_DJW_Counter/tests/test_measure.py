@@ -215,10 +215,16 @@ def main():
     fake = FakeLJM()
     base.ljm = fake                       # the driver reaches ljm through the base class
     dev.handle = 1
+    dev.dev_type = "T7"
+    dev.infos = {"FIRMWARE_VERSION": 1.0300}
     dev.configure()
     names = fake.written_names()
-    check("Clock0 disabled first", names[0] == "DIO_EF_CLOCK0_ENABLE" and
-          fake.writes[0][1] == 0, fake.writes[:1])
+    # order that matters: pin to input, then the clocks, then the EF. Asserting
+    # position 0 would just pin the pin-direction step in place.
+    check("pin direction is set before the clock preamble",
+          names.index("DIO_INHIBIT") < names.index("DIO_EF_CLOCK0_ENABLE"), names[:6])
+    check("Clock0 is disabled with a zero",
+          ("DIO_EF_CLOCK0_ENABLE", 0) in fake.writes, fake.writes[:6])
     check("all three clocks disabled",
           all(("DIO_EF_CLOCK%d_ENABLE" % i, 0) in fake.writes for i in (0, 1, 2)),
           fake.writes[:3])
@@ -291,6 +297,8 @@ def main():
     dev2.get_GUIparameter(gui_params(mod))
     dev2.initialize()
     dev2.handle = 1
+    dev2.dev_type = "T7"
+    dev2.infos = {"FIRMWARE_VERSION": 1.0300}
     dev2.configure()
     dev2.measure()
     cols = dict(zip(dev2.variables, dev2.call()))
@@ -308,6 +316,8 @@ def main():
                                      **{"590A shaping in us": "0.5"}))
     dev3.initialize()
     dev3.handle = 1
+    dev3.dev_type = "T7"
+    dev3.infos = {"FIRMWARE_VERSION": 1.0300}
     dev3.configure()
     check("channel B enabled CIO1", ("DIO17_EF_ENABLE", 1) in turn.writes)
     dev3.measure()

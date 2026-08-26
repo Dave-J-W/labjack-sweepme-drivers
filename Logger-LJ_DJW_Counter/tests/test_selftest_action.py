@@ -134,6 +134,8 @@ def make_device(mod, base, fake, **overrides):
     dev.get_GUIparameter(gui_params(mod, **overrides))
     base.ljm = fake
     dev.handle = 1
+    dev.dev_type = "T7"      # normally set by connect()
+    dev.infos = {"FIRMWARE_VERSION": 1.0300}
     return dev
 
 
