@@ -97,6 +97,16 @@ SHAPING_OPTIONS = [SHAPING_UNSET, "0.5", "1.5", "3.0"]
 # across gates can then be compared against the Fano factor (1 - m*tau)^2.
 MAX_GATE_S = 1.0
 
+# Extra columns that only exist when several gates are averaged: with one gate
+# there is no spread to measure, and two permanently-NaN columns would be noise.
+FANO_COLUMNS = ("fano_measured", "fano_predicted")
+FANO_UNITS = {"fano_measured": "", "fano_predicted": ""}
+
+# Below this many gates the variance estimate is too noisy to conclude anything:
+# its relative standard error is sqrt(2/(K-1)), which is 71 % at K = 5. The
+# diagnostic still reports, but it will not flag, and it says so.
+FANO_MIN_USEFUL_GATES = 10
+
 # PWM Out is only available on these T7 pins. FIO0 is on the screw terminals, so
 # it is the easiest jumper to the DB15 counter pins.
 PWM_PIN_OPTIONS = ["FIO0", "FIO2", "FIO3", "FIO4", "FIO5"]
@@ -146,6 +156,9 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         self.stream = None
         self.channel_spec = None
         self.results = []
+        self.gates_to_average = 1
+        self.last_correction = None
+        self.last_fano = None
 
     def set_GUIparameter(self):
 
@@ -153,6 +166,7 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
             "Acquisition": None,
             "Channel": list(channels.channel_names()),
             "Gate time in s": 0.1,
+            "Gates to average": 1,
             "Scan rate in Hz": 1000.0,
             " ": None,
             "Dead time": None,
@@ -187,6 +201,10 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
 
         self.channel_name = parameter["Channel"]
         self.gate_s = float(parameter["Gate time in s"])
+        self.gates_to_average = int(parameter["Gates to average"])
+        if self.gates_to_average < 1:
+            msg = "Gates to average must be at least 1"
+            raise ValueError(msg)
         self.scan_rate_hz = float(parameter["Scan rate in Hz"])
         if self.gate_s <= 0:
             msg = "Gate time must be positive"
@@ -226,6 +244,17 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         if self.selftest_rollover_s <= 0:
             msg = "Self-test rollover duration must be positive"
             raise ValueError(msg)
+
+        # The spread across averaged gates is a free check on tau and the wiring,
+        # so the two Fano columns appear only when there is a spread to measure.
+        self.variables = list(deadtime.Correction.COLUMNS)
+        if self.gates_to_average > 1:
+            self.variables += list(FANO_COLUMNS)
+        units = dict(deadtime.Correction.UNITS)
+        units.update(FANO_UNITS)
+        self.units = [units[v] for v in self.variables]
+        self.plottype = [v != "flags" for v in self.variables]
+        self.savetype = [True] * len(self.variables)
 
         self.channel_spec = self._resolve_channel()
 
@@ -330,7 +359,7 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
                     pass
                 self.stream = None
 
-    def measure(self):
+    def _measure_one_gate(self):
         """Acquire one gate and correct it.
 
         The gate boundary is reset first so the gate lies wholly inside this
@@ -372,10 +401,36 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         )
         self.last_correction = correction
         self.last_stats = stats
+        return correction
+
+    def measure(self):
+        """Acquire the configured number of gates and report one row.
+
+        With one gate this is a single measurement. With several, they are
+        averaged -- which is how a long integration is built here, rather than by
+        lengthening the gate past where LJM's host buffering has been
+        characterised. The statistics are identical and the spread across gates
+        becomes a free check on tau and the wiring.
+        """
+        gates = [self._measure_one_gate() for _ in range(self.gates_to_average)]
+
+        if self.gates_to_average == 1:
+            correction, diag = gates[0], None
+        else:
+            correction, diag = deadtime.average_gates(gates, self.channel_spec)
+            if diag["n_gates"] < FANO_MIN_USEFUL_GATES:
+                # sqrt(2/(K-1)) is 71 % at K = 5: the number is reported, but it
+                # cannot support a conclusion, so it must not raise a flag either
+                diag = dict(diag, flags=())
+
+        self.last_correction = correction
+        self.last_fano = diag
 
         row = correction.as_row()
         # the flags column travels as the bitfield the brief specifies, not text
         row[-1] = float(deadtime.flags_to_bits(correction.flags))
+        if self.gates_to_average > 1:
+            row += [diag["fano_measured"], diag["fano_predicted"]]
         self.results = row
 
     def call(self):
@@ -476,11 +531,6 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         return (f"Principal branch confirmed: rate fell {-change * 100:.1f} % with the "
                 f"flux ({m1:.0f} -> {m2:.0f} cps). Corrected rates are meaningful, "
                 "subject to the reported sigma_sys.")
-
-    def _measure_one_gate(self):
-        """One fresh gate, corrected, without touching self.results."""
-        self.measure()
-        return self.last_correction
 
     def run_loopback_selftest(self):
         """Jumper the T7's own PWM into the counter and validate the chain.

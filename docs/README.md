@@ -346,6 +346,7 @@ path — its microsecond dead time makes the T7's nanosecond limits irrelevant.
 | `verify_deadtime_branch` action | `main.py` | done |
 | Loopback self-test as a driver action | `main.py`, `loopback_selftest.py` | done |
 | Absolute `counter_abs` / `core_timer_abs` anchors | `t7_stream.py` | done |
+| Gate averaging + Fano variance diagnostic | `deadtime.py`, `main.py` | done |
 | `measure()` on the stream path | [`main.py`](../Logger-LJ_DJW_Counter/main.py) | done |
 
 All of it is wired: `measure()` runs on the stream path, and the old

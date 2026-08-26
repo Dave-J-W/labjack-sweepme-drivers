@@ -399,6 +399,86 @@ check("at 0.5 us shaping tau_min is already above the floor",
       floored["tau_min_s"] > 500e-9, floored["tau_min_s"])
 check("the floor is recorded", ch.FRONTENDS["ORTEC_590A"]["tau_floor_s"] == 500e-9)
 
+print("\n[13i] the Fano diagnostic across averaged gates")
+import random  # noqa: E402
+random.seed(11)
+
+tau_a, gate_a = A["tau_nom_s"], 0.1
+m_a = dt.m_type1(3e5, tau_a)
+pred = dt.fano_factor(m_a, tau_a)
+mean_counts = m_a * gate_a
+check("dead time makes counting sub-Poisson", pred < 1.0, pred)
+check("prediction is (1-m*tau)^2", close(pred, (1 - m_a * tau_a) ** 2))
+check("and is NaN where the derivation does not apply -- type II",
+      math.isnan(dt.fano_prediction(m_a, tau_a, "type2")))
+check("and for no model at all", math.isnan(dt.fano_prediction(m_a, tau_a, "none")))
+
+
+def draw(k, inflate=1.0):
+    sd = math.sqrt(mean_counts * pred * inflate)
+    return [max(0, int(round(random.gauss(mean_counts, sd)))) for _ in range(k)]
+
+
+def averaged(counts):
+    return dt.average_gates([dt.correct(c, gate_a, A) for c in counts], A)
+
+# a well-behaved source at K=100 should land on the prediction
+comb, diag = averaged(draw(100))
+# the tolerance has to come from the statistics, not a round number: the relative
+# standard error of a variance from K samples is sqrt(2/(K-1)), which is 14 % at
+# K = 100, so a fixed +/-0.1 would fail on perfectly good draws
+tol_100 = 3 * pred * math.sqrt(2.0 / 99)
+check("K=100, correct variance: F_meas within 3 sigma of prediction",
+      abs(diag["fano_measured"] - pred) < tol_100,
+      (diag["fano_measured"], pred, tol_100))
+check("and within a couple of sigma", abs(diag["excess_sigma"]) < 3, diag["excess_sigma"])
+check("so no flag", dt.VARIANCE_EXCESS not in comb.flags, comb.flags)
+
+# 3x excess variance -- double counting, afterpulsing or a drifting source
+comb, diag = averaged(draw(100, inflate=3.0))
+check("K=100, 3x excess: detected", dt.VARIANCE_EXCESS in comb.flags, comb.flags)
+check("and it is many sigma", diag["excess_sigma"] > 5, diag["excess_sigma"])
+
+# the honest negative: at K=5 the variance estimate cannot support a conclusion,
+# so a real 3x excess is NOT flagged. sqrt(2/(K-1)) is 71 % there.
+comb, diag = averaged(draw(5, inflate=3.0))
+check("K=5 cannot resolve even a real 3x excess",
+      dt.VARIANCE_EXCESS not in comb.flags, (diag["excess_sigma"], comb.flags))
+check("which is a property of the statistic, not a bug: sqrt(2/(K-1)) = 71 %",
+      abs(math.sqrt(2.0 / 4) - 0.7071) < 0.001)
+
+print("\n[13j] averaging arithmetic")
+gates = [dt.correct(10000, 0.1, A) for _ in range(20)]
+comb, diag = dt.average_gates(gates, A)
+check("counts are summed", comb.counts_raw == 200000, comb.counts_raw)
+check("dt is summed", close(comb.dt_s, 2.0), comb.dt_s)
+check("rate is the mean", close(comb.rate_measured, 1e5), comb.rate_measured)
+one = dt.correct(10000, 0.1, A)
+check("sigma_stat improves as sqrt(K)",
+      close(comb.sigma_stat, one.sigma_stat / math.sqrt(20), 1e-6),
+      (comb.sigma_stat, one.sigma_stat / math.sqrt(20)))
+# the one that would be easy to get wrong: a scale error does not average down
+check("sigma_sys relative value is unchanged by averaging",
+      close(comb.sigma_sys / comb.rate_corrected,
+            one.sigma_sys / one.rate_corrected, 1e-9),
+      (comb.sigma_sys / comb.rate_corrected, one.sigma_sys / one.rate_corrected))
+check("identical gates give zero spread", diag["fano_measured"] == 0.0,
+      diag["fano_measured"])
+check("a single gate averages to itself",
+      dt.average_gates([one], A)[0].counts_raw == one.counts_raw)
+check("and reports no spread from one sample",
+      math.isnan(dt.average_gates([one], A)[1]["fano_measured"]))
+try:
+    dt.average_gates([], A)
+    check("averaging nothing refused", False, "no exception")
+except dt.DeadTimeError:
+    check("averaging nothing refused", True)
+# flags from any gate survive into the average
+flagged = [dt.correct(10000, 0.1, A, extra_flags=("TIMING_FAULT",))] + gates[:5]
+check("a flag on one gate reaches the average",
+      "TIMING_FAULT" in dt.average_gates(flagged, A)[0].flags,
+      dt.average_gates(flagged, A)[0].flags)
+
 print("\n[14] config flags propagate to every gate")
 prov = dict(A, config_flags=("PROVISIONAL_TAU",))
 res = dt.correct(10000, 0.1, prov)

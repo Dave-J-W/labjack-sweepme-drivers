@@ -81,6 +81,7 @@ FLAG_BITS = {
     RESPONSE_NOT_MODELLED: 1 << 13,
     BLR_DEGRADED: 1 << 14,
     TAU_BAND_PAST_BREAKEVEN: 1 << 16,
+    "VARIANCE_EXCESS": 1 << 17,
     # raised by the acquisition layer, carried through so one column covers both
     "TIMING_FAULT": 1 << 7,
     "LJM_DUMMY_SEEN": 1 << 8,
@@ -212,6 +213,140 @@ def fano_factor(m, tau):
     """Var(N)/E(N) of the raw counts, type I. Here to document why sigma_stat
     uses N_raw, and to be asserted in tests rather than trusted."""
     return (1.0 - m * tau) ** 2
+
+
+# --- variance across gates --------------------------------------------------
+
+VARIANCE_EXCESS = "VARIANCE_EXCESS"        # spread across gates beats prediction
+
+
+def fano_diagnostic(counts, tau=None, model=None, z=None):
+    """Compare the observed spread across gates against the Fano prediction.
+
+    This is the diagnostic that averaging short gates buys for free. Dead time
+    makes the raw counts sub-Poissonian with Fano factor (1 - m*tau)^2, so a
+    measured F near the prediction is a real check that tau and the wiring are
+    sane -- it is sensitive to the same things a rate measurement cannot see.
+
+    It is deliberately **one-sided**. Excess variance means double counting,
+    afterpulsing or a drifting source, and any of those inflate the spread; a
+    deficit means essentially nothing, since nothing plausible makes counting
+    quieter than Poisson-with-dead-time. So only F > prediction is reported, and
+    even then as suggestive rather than conclusive.
+
+    The threshold accounts for how badly a variance is estimated from few
+    samples: the relative standard error of s^2 is about sqrt(2/(K-1)), which at
+    K = 10 is 47 %. A fixed percentage threshold would therefore fire constantly
+    on small averages. z is in units of that standard error.
+
+    tau, model and z are accepted and ignored: the prediction needs the measured
+    rate, which needs the gate length, so average_gates() fills fano_predicted in
+    afterwards via fano_prediction(). They stay in the signature because callers
+    naturally have them to hand.
+    """
+    k = len(counts)
+    out = {
+        "n_gates": k,
+        "mean_counts": NAN,
+        "variance_counts": NAN,
+        "fano_measured": NAN,
+        "fano_predicted": NAN,
+        "excess_sigma": NAN,
+        "flags": (),
+    }
+    if k < 2:
+        # a variance needs at least two samples; one gate is not a spread
+        return out
+
+    mean = sum(counts) / float(k)
+    out["mean_counts"] = mean
+    if mean <= 0:
+        return out
+
+    var = sum((c - mean) ** 2 for c in counts) / float(k - 1)
+    out["variance_counts"] = var
+    measured = var / mean
+    out["fano_measured"] = measured
+
+    # The prediction is a function of the measured *rate*, which needs the gate
+    # length -- so it is left to the caller, which has it. See average_gates().
+    return out
+
+
+def fano_prediction(m, tau, model):
+    """The expected Fano factor, or NaN where the derivation does not apply."""
+    if model == "type1" and tau > 0:
+        return fano_factor(m, tau)
+    return NAN
+
+
+def average_gates(corrections, spec, z=3.0):
+    """Combine several gates into one result, with the variance diagnostic.
+
+    Long integrations are built this way rather than by lengthening the gate:
+    the statistics are identical, LJM's host-side buffering stays out of the way,
+    and the spread across gates becomes a free check on tau and the wiring.
+
+    sigma_stat improves as 1/sqrt(total raw counts), because that is what it is.
+    **sigma_sys does not improve at all** -- it is a scale error, fully
+    correlated across gates, and averaging cannot reduce it. Getting that wrong
+    would understate the error bar by sqrt(K).
+    """
+    usable = [c for c in corrections if c is not None]
+    if not usable:
+        msg = "no gates to average"
+        raise DeadTimeError(msg)
+    if len(usable) == 1:
+        return usable[0], fano_diagnostic([usable[0].counts_raw],
+                                          spec.get("tau_nom_s", 0.0),
+                                          spec.get("deadtime_model", "none"), z)
+
+    k = len(usable)
+    total_counts = sum(c.counts_raw for c in usable)
+    total_dt = sum(c.dt_s for c in usable)
+    mean_m = total_counts / total_dt if total_dt > 0 else NAN
+
+    ok = [c for c in usable if c.ok and not math.isnan(c.rate_corrected)]
+    if ok:
+        mean_n = sum(c.rate_corrected for c in ok) / len(ok)
+        # relative systematic of a single gate, carried across unchanged
+        rel_sys = [c.sigma_sys / c.rate_corrected for c in ok
+                   if c.rate_corrected > 0 and not math.isnan(c.sigma_sys)]
+        sigma_sys = (sum(rel_sys) / len(rel_sys)) * mean_n if rel_sys else NAN
+        sigma_stat = mean_n / math.sqrt(total_counts) if total_counts > 0 else NAN
+        factor = mean_n / mean_m if mean_m > 0 else 1.0
+    else:
+        mean_n, sigma_sys, sigma_stat, factor = NAN, NAN, NAN, NAN
+
+    tau = spec.get("tau_nom_s", 0.0) or 0.0
+    model = spec.get("deadtime_model", "none")
+
+    counts = [c.counts_raw for c in usable]
+    diag = fano_diagnostic(counts, tau, model, z)
+    diag["fano_predicted"] = fano_prediction(mean_m, tau, model)
+    if (not math.isnan(diag["fano_measured"])
+            and not math.isnan(diag["fano_predicted"])
+            and diag["fano_predicted"] > 0):
+        # relative standard error of a variance estimated from k samples
+        rel_se = math.sqrt(2.0 / (k - 1))
+        excess = (diag["fano_measured"] - diag["fano_predicted"]) / diag["fano_predicted"]
+        diag["excess_sigma"] = excess / rel_se
+        if diag["excess_sigma"] > z:
+            diag["flags"] = (VARIANCE_EXCESS,)
+
+    flags = set()
+    for c in usable:
+        flags.update(c.flags)
+    flags.update(diag["flags"])
+
+    last = usable[-1]
+    combined = Correction(
+        int(total_counts), total_dt, mean_m, tau, factor, mean_n,
+        sigma_stat, sigma_sys, last.m_tau_max, last.loss_expected,
+        last.counter_abs, last.core_timer_abs, tuple(sorted(flags)),
+        any(c.ok for c in usable), last.loss, model,
+    )
+    return combined, diag
 
 
 # --- per-gate result --------------------------------------------------------

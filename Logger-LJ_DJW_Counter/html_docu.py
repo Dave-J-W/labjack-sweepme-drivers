@@ -48,6 +48,16 @@ html_driver_descript = f"""
     <li><b>Gate time in s</b> - integration time per point. Each measurement spans about
     twice this: one gate is discarded so that the measured gate lies wholly inside the
     settled dwell.</li>
+    <li><b>Gates to average</b> - gates per reported point. Gate time is capped at
+    1 s, so build a long integration here rather than by lengthening the gate: the
+    statistics are the same and the spread across gates becomes a free check on tau
+    and the wiring. Above 1 this adds <b>fano_measured</b> and
+    <b>fano_predicted</b> columns. Dead time makes counting sub-Poissonian with
+    Fano factor (1 - m*tau)^2, so agreement is reassuring and <i>excess</i> variance
+    flags double counting, afterpulsing or a drifting source. The test is one-sided
+    - a deficit means nothing - and it will not flag below 10 gates, because the
+    relative error of a variance from K samples is sqrt(2/(K-1)), 71 % at K = 5.
+    Do not average five gates and conclude the check passed.</li>
     <li><b>Scan rate in Hz</b> - stream scan rate. 1000 Hz is 4 ksamples/s, 4 % of the
     T7's budget, and re-bins to any multiple of 1 ms afterwards. The rate the device
     actually achieves is read back and used.</li>

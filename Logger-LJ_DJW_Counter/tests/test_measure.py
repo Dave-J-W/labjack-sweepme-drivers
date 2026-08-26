@@ -421,6 +421,67 @@ def main():
     except RuntimeError as exc:
         check("refuses without a configured measurement", "Configure" in str(exc))
 
+    print("\n[12e] averaging gates, and the variance diagnostic it buys")
+    # long integrations are built by averaging short gates rather than by
+    # lengthening the gate past where LJM's buffering is characterised
+    gui = mod.Device().set_GUIparameter()
+    check("Gates to average is offered", "Gates to average" in gui)
+    check("and defaults to 1", gui["Gates to average"] == 1, gui["Gates to average"])
+    dev_one = mod.Device()
+    dev_one.get_GUIparameter(gui_params(mod))
+    check("one gate: no Fano columns", "fano_measured" not in dev_one.variables,
+          dev_one.variables[-3:])
+    check("  so thirteen columns", len(dev_one.variables) == 13, len(dev_one.variables))
+    dev_avg = mod.Device()
+    dev_avg.get_GUIparameter(gui_params(mod, **{"Gates to average": 20}))
+    check("averaging adds two Fano columns",
+          dev_avg.variables[-3:] == ["flags", "fano_measured", "fano_predicted"],
+          dev_avg.variables[-3:])
+    check("  so fifteen columns", len(dev_avg.variables) == 15, len(dev_avg.variables))
+    check("units keep pace", len(dev_avg.units) == 15 and len(dev_avg.plottype) == 15)
+    try:
+        mod.Device().get_GUIparameter(gui_params(mod, **{"Gates to average": 0}))
+        check("zero gates refused", False, "no exception")
+    except ValueError:
+        check("zero gates refused", True)
+
+    fake_avg = FakeLJM()
+    base.ljm = fake_avg
+    dev_avg.handle = 1
+    dev_avg.dev_type = "T7"
+    dev_avg.infos = {"FIRMWARE_VERSION": 1.0300}
+    dev_avg.initialize()
+    dev_avg.configure()
+    dev_avg.measure()
+    row = dev_avg.call()
+    cols = dict(zip(dev_avg.variables, row))
+    check("fifteen values returned", len(row) == 15, len(row))
+    # the fake serves a perfectly steady counter, so every gate is identical and
+    # the spread is exactly zero -- Fano 0, well below prediction, and correctly
+    # not flagged, because only excess variance means anything
+    check("counts_raw is the total across 20 gates",
+          cols["counts_raw"] == 20 * 10000, cols["counts_raw"])
+    check("dt_s is the total time", close(cols["dt_s"], 20 * 0.1), cols["dt_s"])
+    check("rate is still 100 kcps", close(cols["rate_measured"], 1e5),
+          cols["rate_measured"])
+    check("a perfectly steady source gives Fano 0", cols["fano_measured"] == 0.0,
+          cols["fano_measured"])
+    check("prediction is (1-m*tau)^2", abs(cols["fano_predicted"] - (1 - 1e5 * 67e-9) ** 2)
+          < 1e-9, cols["fano_predicted"])
+    check("a deficit is not flagged -- only excess means anything",
+          dtm.VARIANCE_EXCESS not in dtm.bits_to_flags(int(cols["flags"])),
+          dtm.bits_to_flags(int(cols["flags"])))
+    # sigma_stat must improve with the total counts, sigma_sys must not
+    single = cols["rate_corrected"] / math.sqrt(20 * 10000)
+    check("sigma_stat scales with the total raw counts",
+          close(cols["sigma_stat"], single), (cols["sigma_stat"], single))
+    one_gate = dtm.correct(10000, 0.1, dev_avg.channel_spec)
+    check("sigma_sys does NOT average down -- it is a scale error",
+          abs(cols["sigma_sys"] / cols["rate_corrected"]
+              - one_gate.sigma_sys / one_gate.rate_corrected) < 1e-6,
+          (cols["sigma_sys"] / cols["rate_corrected"],
+           one_gate.sigma_sys / one_gate.rate_corrected))
+
     print("\n[13] measure() before configure() is refused, not silently wrong")
     dev4 = mod.Device()
     dev4.get_GUIparameter(gui_params(mod))

@@ -117,7 +117,8 @@ untouched, because that file is byte-identical to upstream.
 | Field | Notes |
 |---|---|
 | `Channel` | `A_H8259` (CIO0) or `B_R7154_590A` (CIO1). Selects pin, τ and model together |
-| `Gate time in s` | Integration time. Each point spans about **twice** this — see below |
+| `Gate time in s` | Integration time per gate, capped at 1 s. Each point spans about **twice** this — see below |
+| `Gates to average` | How many gates per point. >1 builds a long integration and adds the variance diagnostic |
 | `Scan rate in Hz` | Stream rate; the device's achieved rate is read back and used |
 | `Dead-time model` | Defaults to the channel's own, except that channel B withholds it — see below. `none` records uncorrected rates |
 | `Front end` | Channel B's electronics |
@@ -139,6 +140,41 @@ rather than because it was dropped:
 - **`Override clock`** → no longer optional. The preamble disables all three
   clocks unconditionally, because Clock0's factory default is enabled and blocks
   both CIO0 and CIO1.
+
+### Long integrations, and the diagnostic they buy
+
+Gates are capped at 1 s. For a longer integration set `Gates to average` rather
+than lengthening the gate: the statistics are identical, LJM's host-side
+buffering stays out of the way, and the spread across gates becomes a free check
+on τ and the wiring.
+
+Dead time makes the raw counts **sub-Poissonian**, with Fano factor
+`F = (1 − mτ)²`. Averaging exposes two extra columns, `fano_measured` and
+`fano_predicted`, and `F ≈ prediction` is a real check — it is sensitive to
+things a rate measurement cannot see.
+
+Three properties worth knowing:
+
+- **It is one-sided.** Excess variance means double counting, afterpulsing or a
+  drifting source. A *deficit* means essentially nothing, since nothing plausible
+  makes counting quieter than Poisson-with-dead-time. Only excess raises
+  `VARIANCE_EXCESS`.
+- **The threshold is in units of the sampling error**, not a fixed percentage.
+  The relative standard error of a variance from K samples is `√(2/(K−1))` — 71 %
+  at K = 5, 14 % at K = 100 — so a fixed threshold would fire constantly on small
+  averages.
+- **Below K = 10 it will not flag at all**, and that is honest rather than
+  cautious: at K = 5 the estimate cannot resolve even a real 3× excess. The
+  numbers are still reported. **Don't average five gates and conclude the check
+  passed.**
+
+`fano_predicted` is NaN unless the model is `type1`: the `(1 − mτ)²` result is
+derived for a non-paralyzable system and does not carry over.
+
+And the one that is easy to get wrong: **`sigma_stat` improves as
+`1/√(total counts)`, `sigma_sys` does not improve at all.** It is a scale error,
+fully correlated across gates; averaging cannot reduce it, and treating it as if
+it could would understate the error bar by `√K`.
 
 ### Why each point takes about two gate times
 
