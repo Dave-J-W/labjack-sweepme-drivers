@@ -70,8 +70,11 @@ for W in [50, 100, 200, 400]:
           f"L=10% at {n_L10:9.4g} cps, L=20% at {n_L20:9.4g} cps")
 
 # ---------------------------------------------------------------
-print("\nCombined error budget, W=100 ns (tau_nom=173 ns, dtau=25 ns), T=0.1 s:")
 tau = (100+no_s)*1e-9
+# derive the header from the values actually used below; it previously said
+# dtau=25 ns while the table was computed with dtau=32.5 ns
+print(f"\nCombined error budget, W=100 ns (tau_nom={tau*1e9:.0f} ns, "
+      f"dtau={dtau*1e9:.1f} ns), T=0.1 s:")
 print(f"{'n [cps]':>9} {'m [cps]':>10} {'loss':>7} {'C':>7} {'sys=n*dtau':>11} "
       f"{'model L^2/2':>12} {'stat 1/sqrtN':>13} {'total':>8}")
 for n in [1e4, 3e4, 1e5, 2e5, 5e5, 1e6, 2e6]:

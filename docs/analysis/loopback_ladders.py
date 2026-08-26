@@ -46,9 +46,6 @@ print("=== Capacitor-loading separation test (LADDER 2 repeated per C) ===")
 print("W_min(C) = t_sync + R_eff*C*ln(Vdrive/(Vdrive-Vih)) ; fit slope -> R_eff, intercept -> t_sync")
 import numpy as np
 k = np.log(3.3/(3.3-2.1))    # 1.012
-for C in [0, 100e-12, 470e-12, 1e-9]:
-    for R in [730, 230]:
-        pass
 print(f"  ln(Vdrive/(Vdrive-Vih)) = {k:.3f}")
 for C in [0,100e-12,470e-12,1000e-12]:
     print(f"  C_added={C*1e12:7.0f} pF -> predicted RC term (R=730 ohm loopback) = "
