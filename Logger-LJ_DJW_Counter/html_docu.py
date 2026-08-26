@@ -57,6 +57,50 @@ html_driver_descript = f"""
     unconfirmed. Every gate is then flagged, so the data stays identifiable.</li>
     </ul>
 
+    <p>Loopback self-test inputs - see the action below:</p>
+    <ul>
+    <li><b>Self-test PWM pin</b> - which output drives the test signal. FIO0 is on the
+    screw terminals and is the easiest jumper to the DB15 counter pins. Only FIO0 and
+    FIO2-FIO5 can do PWM Out on a T7.</li>
+    <li><b>Self-test scope</b> - how much to run. The runtime is in the label because the
+    options differ by two orders of magnitude.
+    <ul>
+      <li><i>acquisition chain (~5 s)</i>: plumbing and gate scaling. Validates the
+      counter enable, the 32-bit reconstruction, the stream differencing and
+      scans_per_gate against a count the crystal fixes exactly. <b>The default, and
+      normally all you need.</b></li>
+      <li><i>and rollover (~4 min)</i>: also runs past CORE_TIMER's 107.4 s wrap, so the
+      modular-difference path is exercised for real rather than reasoned about.</li>
+      <li><i>and width ladders (~5 min)</i>: also sweeps period, high time and low time
+      to measure min_period, min_high and min_low. Only needed if you suspect edges are
+      being missed - see the note on completeness below.</li>
+    </ul></li>
+    <li><b>Self-test cable</b> - short_jumper or production. Recorded in the result file
+    so a dead time measured on a jumper can never be applied to a different
+    installation.</li>
+    <li><b>Self-test rollover in s</b> - duration of the rollover test. Must exceed
+    107.4 s to cross the CORE_TIMER wrap at all; the driver says so if it does not.</li>
+    </ul>
+
+    <p>Action: <b>run_loopback_selftest</b></p>
+    <p>Jumper the selected PWM pin to the active channel's counter pin and the T7 becomes
+    its own signal generator. Source and gate then share the same 80 MHz crystal, so the
+    expected count is an exact integer and any discrepancy is the acquisition chain
+    losing or duplicating edges rather than noise.</p>
+    <p><b>Offline maintenance only.</b> It needs a DIO_EF clock, and that clock blocks one
+    of the counters. It refuses to run without an open connection, while a measurement is
+    configured, or while the other channel's counter is enabled, and it disables the PWM,
+    the counter and all three clocks when it finishes. Disconnect the PMT from the counter
+    terminal first.</p>
+    <p>Results are written to <i>loopback_selftest_&lt;channel&gt;.json</i> in the driver
+    folder, and a one-line summary is reported. If plumbing returns about zero counts the
+    jumper is missing, the pin is wrong, or a clock is conflicting; about half or double
+    means the 32-bit recombination is wrong; more than expected means ringing on the
+    jumper, which is worth fixing because it mimics negative dead time.</p>
+    <p>Note the loopback drives an FIO output (~550 ohm) into a CIO input (~180 ohm), so
+    it is about 3x slower than a real 50 ohm driver. Any min_high or min_low it reports is
+    a conservative <b>upper bound</b>, not the dead time.</p>
+
     <p>Outputs, per gate:</p>
     <ul>
     <li><b>counts_raw</b>, <b>dt_s</b>, <b>rate_measured</b> - the measurement, uncorrected.
@@ -77,10 +121,11 @@ html_driver_descript = f"""
 
     <p>Two things bite in hardware, and neither is correctable in software:</p>
     <ul>
-    <li><b>Do not 50-ohm-terminate channel A at the T7.</b> The H8259 delivers +2.0 V into
-    50 ohm against a ~2.1 V threshold, so a terminated pulse sits at or below threshold.
-    Left open, the far end sees ~4 V, within the T7's 5 V tolerance. See
-    {dio_hyperlink}.</li>
+    <li><b>Channel A's termination: 560 ohm, not 50 ohm.</b> The H8259 delivers +2.0 V
+    into 50 ohm, i.e. 4.0 V open-circuit from a ~50 ohm source. Through 560 ohm that is
+    3.67 V at the pin, comfortably over the ~2.1 V threshold. A 50 ohm terminator would
+    give exactly 2.0 V - just <i>under</i> threshold - and the resulting loss is
+    amplitude-dependent, which no dead-time model describes. See {dio_hyperlink}.</li>
     <li><b>Channel B turns over.</b> A paralyzable dead time makes the measured rate peak
     at 1/(e*tau) and then fall, so one measured rate maps to two true rates. The driver
     refuses to report a corrected rate past that point rather than reporting the lower

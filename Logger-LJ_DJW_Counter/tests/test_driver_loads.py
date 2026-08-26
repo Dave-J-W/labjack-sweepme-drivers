@@ -75,9 +75,18 @@ def main():
     check("shortname set", dev.shortname == "LJ Counter", dev.shortname)
     check("description is non-empty HTML",
           isinstance(dev.description, str) and "<h3>" in dev.description)
-    check("the description warns about terminating channel A",
-          "50-ohm-terminate" in dev.description, "not mentioned")
+    check("the description gives channel A's termination and its amplitude",
+          "560 ohm" in dev.description and "3.67 V" in dev.description, "not mentioned")
+    check("and warns off 50 ohm", "50 ohm terminator" in dev.description)
     check("and about the paralyzable turnover", "turns over" in dev.description)
+    check("documents the self-test action",
+          "run_loopback_selftest" in dev.description)
+    check("and that it is offline-only",
+          "Offline maintenance only" in dev.description)
+    check("and that its width numbers are upper bounds",
+          "upper bound" in dev.description)
+    check("no unresolved f-string braces in the rendered HTML",
+          "{" not in dev.description and "}" not in dev.description)
 
     print("\n[4] the nine output columns")
     dtm = sys.modules[DRIVER_NAME + ".deadtime"]
