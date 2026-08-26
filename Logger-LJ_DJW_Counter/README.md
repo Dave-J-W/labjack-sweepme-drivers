@@ -600,3 +600,13 @@ Not covered: anything that talks to a LabJack. `connect()`, the real
 `read_counter_pins()`, `eStreamStart` onward, and every EF register access need
 the native library and hardware. Passing means the driver loads, and computes
 correctly against known inputs — not that it counts correctly.
+
+For that half there is a step-by-step bench checklist:
+[**Bench validation on real hardware**](../docs/TESTING.md#bench-validation-on-real-hardware)
+in `docs/TESTING.md`. Steps 1–8 need only a jumper wire and no PMT — which pin
+to jumper (not the one you would guess), the exact counts the loopback must
+return, how to read the failure diagnoses, and the `min_low` threshold past
+which calibrating is worse than not. Only step 9 needs a detector.
+
+`docs/TESTING.md` also covers how to run the suites above on this machine:
+there is no `python` on PATH, and the pure-logic suites want both 3.9 and 3.12.

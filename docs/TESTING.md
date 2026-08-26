@@ -1,6 +1,16 @@
 # How the tests run on this machine
 
-Notes for whoever picks this up. Nothing here needs a LabJack.
+Notes for whoever picks this up. Two independent halves:
+
+- **[Host-side suites](#there-is-no-python-on-path)** — everything down to
+  "where the checks are asserted against physics". **Nothing there needs a
+  LabJack.** Passing means the driver loads and computes correctly against known
+  inputs.
+- **[Bench validation](#bench-validation-on-real-hardware)** — the last part.
+  Needs a T7, a jumper wire, and eventually a PMT. This is the half that tells
+  you it *measures* correctly.
+
+Neither substitutes for the other.
 
 ## There is no `python` on PATH
 
@@ -193,3 +203,254 @@ tables, the loopback ladder geometries, the break-even figures. That is
 deliberate: if a communique is revised and the code is not, a test fails and
 names the discrepancy. `docs/analysis/*.py` are the scripts those numbers came
 from, and they run standalone (the ones importing scipy need the 3.9 env).
+
+---
+
+# Bench validation on real hardware
+
+Everything above runs on a laptop. This part does not. The host suites
+deliberately **do not cover** `connect()`, `configure()`, `measure()`,
+`eStreamStart` onward, or any EF register access — those need the native library
+and a device, and are driven by fakes in the suites. So a green suite tells you
+the arithmetic is right, not that the T7 is counting.
+
+Work through this in order. Steps 1–8 need **no PMT**; only step 9 does.
+
+## Step 1 — the pin, which is the easy thing to get wrong
+
+The loopback jumper goes from an FIO output to **the selected channel's own
+counter pin**. This rig is wired to CIO0 and CIO1:
+
+| `Channel` | Counter pin | Jumper FIO0 to | Clock the test uses |
+|---|---|---|---|
+| `A_H8259` | DIO16 = **CIO0** | CIO0 | **Clock2** |
+| `B_R7154_590A` | DIO17 = **CIO1** | CIO1 | **Clock1** |
+
+**Not CIO2.** DIO18/CIO2 is the conflict-free counter *in general*, and earlier
+revisions of the design specified it, but it is not what is connected here.
+
+Note the inversion, which reads backwards: CIO0 is tested with Clock**2** and
+CIO1 with Clock**1**, because each counter is blocked by the *other* 16-bit
+clock. You do not choose the clock — `resolve_clock()` derives it from the
+counter pin, and `run_loopback_selftest` raises if it disagrees with the
+channel's declared `loopback_clock`. If you see that error, the jumper is on the
+wrong pin.
+
+FIO0 is the default because it is on the **screw terminals**, so it is the
+easiest jumper to reach the DB15 counter pins. Only FIO0 and FIO2–FIO5 can do
+PWM Out on a T7; anything else raises.
+
+## Step 2 — physical prep
+
+1. **Disconnect the PMT from the counter terminal.** The driver prints a
+   reminder but cannot enforce it. A detector left connected adds its own edges
+   to the PWM's, and every count comes out high.
+2. Fit the jumper FIO0 to the pin from step 1. Keep it **short** — step 7
+   explains why wire length changes what the measurement is worth.
+3. While you are in there: confirm **channel A is terminated 560 Ω at the T7,
+   not 50 Ω.** The H8259 gives +2.0 V into 50 Ω against a ~2.1 V threshold, so a
+   50 Ω terminator sits the pulse *below* threshold. The resulting loss is
+   amplitude-dependent and no dead-time model describes it. 560 Ω puts 3.67 V at
+   the pin.
+
+## Step 3 — set the gate explicitly, or the numbers will not match
+
+**This changed with the counting-time GUI and is the likeliest surprise.** The
+self-test reuses the measurement's gate — `run_loopback_selftest` passes
+`self.gate_s` straight through — and in simple mode that gate is *derived*. At
+the 1 s default it is 0.05 s, so the plumbing test expects **5 000** counts, not
+the 10 000 the reference below quotes.
+
+Pass/fail is still exact either way, because `expected` is computed from the gate
+the device actually reported. But for a reference bench run, pin it:
+
+- **`Simple mode` off**
+- **`Gate time in s` = 0.1**
+- `Scan rate in Hz` = 1000
+
+Then every figure below matches as written.
+
+## Step 4 — get an open connection without a configured stream
+
+There is a chicken-and-egg here. The action needs a device handle, but refuses to
+run while a measurement is configured, because it needs a DIO_EF clock and that
+clock blocks one of the counters. So:
+
+1. Select the device in the sequencer.
+2. **Run one sweep point, then stop.** `unconfigure()` tears the stream down and
+   leaves `self.stream = None`, while the handle stays open — exactly the state
+   the action wants.
+3. Invoke action `run_loopback_selftest`.
+
+It refuses, with a specific message, in three cases. All three mean what they
+say:
+
+| Message contains | Cause |
+|---|---|
+| `open connection` | never connected; run a point first |
+| `concurrently` | a measurement is still configured; stop the sequencer |
+| `will block the counter on DIO…` | the **other** channel's counter is still enabled |
+
+## Step 5 — quick scope (~5 s): the two tests that must pass
+
+`Self-test scope` = *acquisition chain (~5 s)*. The default, and normally all you
+need. Runs tests 1 and 2.
+
+### Test 1 — plumbing
+
+One PWM geometry: `roll=800`, `config_a=400`, `divisor=1`. On the 80 MHz core
+clock that is a 12.5 ns tick, so:
+
+- **100 kHz**, 50 % duty — 5 µs high, 5 µs low
+- at a 0.1 s gate, **exactly 10 000 counts**
+
+Exactly, not approximately: source and gate share the same crystal, so the
+expected count is an integer and any deviation is the chain losing or inventing
+edges rather than noise. That one number validates the counter enable, the 32-bit
+LSW/MSW reconstruction, the stream differencing and `scans_per_gate` at once.
+
+The tolerance is **two-sided** — `0.999 ≤ ratio ≤ 1 + 1/expected`, so at 10 000
+expected the pass window is measured ∈ **[9990, 10001]**. Two-sided on purpose:
+over-counting is not a lesser fault than under-counting. It looks like *negative*
+dead time — a super-linear response no correction model can represent — so it has
+to be caught, not fitted.
+
+> **Read the raw counts, not just `pass`.** The window is lopsided: 0.999 on the
+> low side is 10 counts at 10 000 expected, where the high side allows 1. A
+> ~5-count shortfall passes. If you care about small systematics, look at `ratio`
+> in the sidecar rather than trusting the boolean.
+
+`diagnosis` names the failure mode for you:
+
+| `ratio` | `diagnosis` says | What to actually do |
+|---|---|---|
+| < 0.01 | jumper missing, wrong counter pin, or clock conflict | Check the jumper seats. Re-check step 1's pin. Clock0 is enabled by factory default and blocks **both** CIO0 and CIO1 |
+| ≈ 0.5 or ≈ 2.0 | 32-bit LSW/MSW recombination wrong, or `STREAM_DATA_CAPTURE_16` misplaced | A code fault, not a wiring one. The capture register must *immediately* follow each 32-bit register in the scan list |
+| > 1.0 | ringing or double counting on the jumper | Shorten the jumper. Worth fixing — it mimics negative dead time |
+| slightly < 1 | edges missed at this width or period | Run the full scope (step 7) to find where |
+
+### Test 2 — gate scaling
+
+The same 100 kHz PWM across three gate lengths: **0.01 s, 0.1 s, 1.0 s** →
+expected **1 000 / 10 000 / 100 000** counts. These are fixed in the test,
+independent of the GUI gate. This is what catches a `scans_per_gate` arithmetic
+error, which test 1 alone cannot see because it uses a single gate length.
+
+Check `worst_abs_error_counts` in the summary. It should be **≤ ~1 count**.
+
+## Step 6 — rollover scope (~4 min): run this once
+
+`Self-test scope` = *and rollover (~4 min)*. Adds test 3 on top of 1 and 2.
+
+`CORE_TIMER` is 32 bits at 40 MHz, so it wraps every **107.37 s**. The wrapped
+difference is reasoned about everywhere in this design; this is the only thing
+that exercises it for real.
+
+- Leave `Self-test rollover in s` at **210** — comfortably past one wrap. Below
+  107.4 s the modular path is never crossed, and the driver says so rather than
+  reporting a hollow pass.
+- Expect `core_timer_wraps` **≥ 1** in the result.
+- The metric is the **worst single gate**, not an average: a rollover bug shows
+  up as one wildly wrong gate, which an average would bury. Any gate off by
+  **> 1.0 count** lands in `bad_gates` (first 10 kept) and fails the test.
+
+## Step 7 — width ladders (~5 min): only when you need them
+
+`Self-test scope` = *and width ladders (~5 min)*. Adds tests 4–6. Needed if test
+1 came back slightly low, or if you want a measured τ instead of a
+datasheet-reasoned one.
+
+Three ladders, each holding one thing fixed so a shortfall is attributable:
+
+| Ladder | Sweep | Held fixed | Measures |
+|---|---|---|---|
+| 4, frequency | 10 kHz → 40 MHz at 50 % duty | duty cycle | `min_period_ns` |
+| 5, high time | `config_a` 800 → 1 at `roll=8000` | period ~100 µs, so the gap can never be the limit | `min_high_ns` |
+| 6, low time | `roll` 8000 → 18 at `config_a=16` | high time 200 ns | **`min_low_ns`** |
+
+Ladder 6 is the one that matters: it measures the **counter's re-arm interval**,
+which is the term that actually enters τ. All of channel A's ±12.5 ns τ
+uncertainty is that unmeasured re-arm.
+
+Pass here is **one-sided** (`passes()`, shortfall only), because the ladders walk
+*down* until edges start being missed. Over-counting is caught separately by
+`detect_extra_edges()` and reported as `extra_edges` — a non-zero count there
+means ringing, and it fails.
+
+### The criterion that decides whether this was worth doing
+
+`recommend_tau()` maps `min_low_ns` onto driver τ parameters, and the band it
+produces is **asymmetric on purpose**: τ_min keeps the 25 ns synchroniser floor
+rather than the measured `min_low`, because the measurement is an *upper bound*
+inflated by the loopback's own source impedance, and using it as a lower bound
+too would understate the uncertainty.
+
+The consequence, stated plainly:
+
+| `min_low` measures | Resulting band | Verdict |
+|---|---|---|
+| ~25 ns | ±13 ns | The advertised win. 1 % ceiling moves 800 kcps → ~3.3 Mcps |
+| ~50 ns | ±25 ns | Barely better than the ±32 ns a-priori band |
+| **> ~90 ns** | worse than ±32 ns | **Worse than not calibrating.** Do not ship it |
+
+If you land above ~90 ns: **shorten the jumper and re-run.** The loopback drives
+an FIO output (~550 Ω) into a CIO input (~180 Ω) — ~730 Ω total against ~230 Ω
+for a real 50 Ω driver, so the path is about **3× slower than production**, and a
+50 ns `min_low` is entirely plausible from the cable alone. Every `min_high` and
+`min_low` this test reports is a **conservative upper bound, not a dead time.**
+
+## Step 8 — the sidecar, and why the cable field is load-bearing
+
+Results are written to `loopback_selftest_<channel>.json` in the driver folder,
+and a one-line summary is returned to the GUI. Keys: `schema`, `timestamp_utc`,
+`device`, `pins`, `cable`, `stream`, `tests`, `measured`, `recommendations`.
+
+Set **`Self-test cable`** honestly — `short_jumper` for a bench jumper,
+`production` for the real installation. `sidecar_is_applicable()` refuses to seed
+τ from a run whose device serial, pins **or cable** differ from the current
+setup. A τ measured on a short jumper and applied to a 6 ft coax run is worse
+than no calibration at all: it biases confidently in the wrong direction instead
+of merely being uncertain.
+
+`recommendations` always carries a `note` repeating the impedance caveat, so the
+number cannot travel without it.
+
+### Teardown — what the action guarantees
+
+On the way out, in a `finally` block so a mid-test failure cannot skip it:
+
+1. PWM disabled on the FIO pin.
+2. **All three DIO_EF clocks re-disabled.** A clock left enabled would block the
+   counter on the next measurement — silently, with the enable write appearing to
+   succeed.
+3. The counter's DIO_EF disabled, so no stale EF blocks the other channel.
+
+Then remove the jumper and reconnect the PMT.
+
+## Step 9 — what actually needs a real PMT
+
+Only two things, and only one of them is a test.
+
+**Dark sanity.** Reconnect the PMT, take one point at defaults. Check the log for
+the firmware verdict and the new timing-plan line (`1 s counting time -> 20 gates
+of 0.05 s … about 1.05 s`). Expect `flags` = 0 and a small non-zero `counts_raw`.
+
+**`verify_deadtime_branch`** needs real light *and* an actuator, and is **channel
+B only** — it declines on channel A, which is monotonic and has no branch to
+resolve. Configure and start a measurement, run the action, and when it prompts,
+**reduce the flux by a known factor** (attenuator, slit, HV, shutter). Rate fell
+→ principal branch. Rate rose → `SATURATED`, and every corrected rate from that
+channel is wrong. Barely moved → too near the turnover. Run it at setup and at
+the **brightest point** of any planned sweep.
+
+Two notes on the diagnostics real data gives back:
+
+- `fano_measured` vs `fano_predicted` is a free check on τ and the wiring, and
+  simple mode now turns it on by default (20 gates). But `fano_predicted` is NaN
+  unless the model is `type1`, and channel B ships with its correction withheld
+  (`none`) — so **in practice this check works on channel A only.** One-sided:
+  excess variance means something, a deficit means nothing.
+- On channel B, `loss_expected` is the only column telling you the raw rate is
+  low, and the shaping setting scales it. If the 590A's front panel is at 1.5 or
+  3.0 µs, set `Shaping time in us` to match. It moves no reported rate, but it
+  stops that advisory column being 3–6× optimistic.
