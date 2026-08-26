@@ -41,11 +41,18 @@ CHANNELS = {
         # nothing, so the module's own 35 ns paralyzable pulse-pair resolution is
         # subsumed entirely -- which is why this channel is type I even though
         # the module alone would be type II.
+        # As built: 560 ohm at the T7 end, reported working. The module is +2.0 V
+        # into 50 ohm, i.e. 4.0 V open-circuit from a ~50 ohm source, so 560 ohm
+        # puts 3.67 V at the pin -- 1.75x the ~2.1 V threshold. A 50 ohm
+        # terminator would give exactly 2.0 V, just *under* threshold, which is
+        # the configuration Communique 4 warns against. 560 ohm keeps most of the
+        # amplitude while damping the line better than leaving it open.
+        "termination_ohm": 560,
         "notes": (
             "tau dominated by the T7 re-arm, not the module. Module PPR 35 ns "
-            "(paralyzable) is subsumed. DO NOT 50-ohm-terminate at the T7: the "
-            "module gives +2.0 V into 50 ohm against a ~2.1 V threshold, so a "
-            "terminated pulse sits at or below threshold."
+            "(paralyzable) is subsumed. Terminated with 560 ohm at the T7, giving "
+            "3.67 V at the pin against a ~2.1 V threshold. Do NOT use 50 ohm: "
+            "that gives exactly 2.0 V, below threshold."
         ),
     },
     "B_R7154_590A": {

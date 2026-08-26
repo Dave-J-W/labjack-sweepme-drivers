@@ -263,7 +263,28 @@ def tolerance_counts(expected):
 
 
 def passes(measured, expected, threshold=0.999):
+    """Did this point count enough edges?
+
+    One-sided on purpose: the width and period ladders walk *down* until edges
+    start being missed, so only the shortfall is interesting there. Over-counting
+    on those ladders is picked up separately by detect_extra_edges().
+    """
     return ratio(measured, expected) >= threshold
+
+
+def within_tolerance(measured, expected, threshold=0.999):
+    """Did this point count the right number of edges, in either direction?
+
+    Use this wherever the expected count is known exactly and any deviation is a
+    fault -- the plumbing and gate-scaling tests. A one-sided check would pass a
+    chain that over-counts, and over-counting is not a lesser problem: it looks
+    like *negative* dead time, a super-linear response no correction model can
+    represent, so it has to be caught rather than fitted.
+
+    The high side allows the same one count of gate/PWM phase as the low side.
+    """
+    r = ratio(measured, expected)
+    return threshold <= r <= 1.0 + tolerance_counts(expected)
 
 
 def smallest_passing(rows, key, threshold=0.999):
@@ -356,6 +377,233 @@ def min_shaped_width(min_high_ns, margin=3.0):
 
 
 # --- sidecar ----------------------------------------------------------------
+
+SCOPE_QUICK = "quick"
+SCOPE_ROLLOVER = "rollover"
+SCOPE_FULL = "full"
+SCOPES = (SCOPE_QUICK, SCOPE_ROLLOVER, SCOPE_FULL)
+
+# CORE_TIMER is 32 bits at 40 MHz, so it wraps every 107.37 s. Test 3 has to run
+# past that to exercise the modular difference for real.
+CORE_TIMER_WRAP_S = (2 ** 32) / 40e6
+ROLLOVER_DEFAULT_S = 210.0
+
+
+class LoopbackRunner:
+    """Drives the ladders against an already-started counter.
+
+    The counter is injected rather than constructed here: it belongs to
+    t7_stream, and importing that module would register it in sys.modules under a
+    bare name -- the collision the driver-qualified loads exist to avoid. It has
+    to provide reset_gate_boundary(), read_gates(), set_gate() and
+    scan_rate_actual.
+
+    sleep is injected too, so tests do not have to wait.
+    """
+
+    def __init__(self, ljm, handle, counter, pwm_dio, clock, divisor=1,
+                 settle_s=0.005, discard_gates=2, sleep=None,
+                 clock_source_register="CLOCK_SOURCE"):
+        self.ljm = ljm
+        self.handle = handle
+        self.counter = counter
+        self.pwm_dio = pwm_dio
+        self.clock = clock
+        self.divisor = divisor
+        self.settle_s = settle_s
+        self.discard_gates = discard_gates
+        self.clock_source_register = clock_source_register
+        if sleep is None:
+            import time
+            sleep = time.sleep
+        self._sleep = sleep
+
+    # -- one sweep point --
+
+    def measure_point(self, roll, config_a, gate_s=None):
+        """Configure the PWM, let it settle, and measure one gate.
+
+        The PWM is torn down and rebuilt rather than updated in place, and the
+        next couple of gates are discarded: ROLL_VALUE takes up to a full period
+        to load, so a gate taken too soon spans two different frequencies.
+        """
+        geom = set_pwm(self.ljm, self.handle, self.pwm_dio, self.clock, roll,
+                       config_a, self.divisor,
+                       clock_source_register=self.clock_source_register)
+        if gate_s is not None:
+            self.counter.set_gate(gate_s)
+        self._sleep(self.settle_s)
+
+        self.counter.reset_gate_boundary()
+        gate = self._next_gates(1 + self.discard_gates)[-1]
+
+        expected = geom["f_hz"] * gate.dt_s
+        return {
+            "roll": roll,
+            "config_a": config_a,
+            "f_hz": geom["f_hz"],
+            "high_ns": geom["high_s"] * 1e9,
+            "low_ns": geom["low_s"] * 1e9,
+            "period_ns": (geom["high_s"] + geom["low_s"]) * 1e9,
+            "gate_s": gate.dt_s,
+            "expected": expected,
+            "measured": gate.counts_raw,
+            "ratio": ratio(gate.counts_raw, expected) if expected > 0 else float("nan"),
+            "flags": list(gate.flags),
+        }
+
+    def _next_gates(self, count):
+        gates = []
+        while len(gates) < count:
+            new, _ = self.counter.read_gates()
+            if not new:
+                continue
+            gates.extend(new)
+        return gates[:count] if len(gates) >= count else gates
+
+    # -- the individual tests --
+
+    def test_plumbing(self, roll=800, config_a=400):
+        """Test 1: 100 kHz at 50 % duty, expect exactly 10 000 counts per 0.1 s.
+
+        Validates counter enable, stream differencing, the 32-bit
+        reconstruction and the gate length in one shot. A result near zero means
+        the wrong pin or a clock conflict; near half or double means the
+        LSW/MSW recombination is wrong.
+        """
+        point = self.measure_point(roll, config_a)
+        point["pass"] = within_tolerance(point["measured"], point["expected"])
+        point["diagnosis"] = self._diagnose(point)
+        return point
+
+    @staticmethod
+    def _diagnose(point):
+        r = point["ratio"]
+        if point.get("pass"):
+            return "ok"
+        if r < 0.01:
+            return ("counts ~0: jumper missing, wrong counter pin, or a clock conflict "
+                    "(check Clock0 is disabled)")
+        if 0.45 < r < 0.55 or 1.9 < r < 2.1:
+            return ("counts about half or double: the 32-bit LSW/MSW recombination is "
+                    "wrong, or STREAM_DATA_CAPTURE_16 is misplaced in the scan list")
+        if r > 1.0:
+            return "counts high: ringing or double counting on the jumper"
+        return "counts low: edges being missed at this width or period"
+
+    def test_gate_scaling(self, gates_s=(0.01, 0.1, 1.0), roll=800, config_a=400):
+        """Test 2: the same PWM across gate lengths, to check scans_per_gate."""
+        rows = [self.measure_point(roll, config_a, gate_s=g) for g in gates_s]
+        for row in rows:
+            row["pass"] = within_tolerance(row["measured"], row["expected"])
+        worst = max((abs(r["measured"] - r["expected"]) for r in rows), default=0.0)
+        return {
+            "points": rows,
+            "pass": all(r["pass"] for r in rows),
+            "worst_abs_error_counts": worst,
+        }
+
+    def test_rollover(self, duration_s=ROLLOVER_DEFAULT_S, roll=800, config_a=400,
+                      gate_s=0.1, clock_s=None):
+        """Test 3: run past CORE_TIMER's 107.4 s wrap and check every gate.
+
+        A rollover bug shows up as one wildly wrong gate rather than a drift, so
+        the metric is the worst single gate, not an average.
+        """
+        if clock_s is None:
+            import time
+            clock_s = time.time
+        set_pwm(self.ljm, self.handle, self.pwm_dio, self.clock, roll, config_a,
+                self.divisor, clock_source_register=self.clock_source_register)
+        self.counter.set_gate(gate_s)
+        self._sleep(self.settle_s)
+        self.counter.reset_gate_boundary()
+
+        geom = pwm_geometry(roll, config_a, self.divisor)
+        start = clock_s()
+        n_gates, worst, bad = 0, 0.0, []
+        while clock_s() - start < duration_s:
+            new, _ = self.counter.read_gates()
+            for gate in new:
+                n_gates += 1
+                expected = geom["f_hz"] * gate.dt_s
+                err = abs(gate.counts_raw - expected)
+                worst = max(worst, err)
+                if err > 1.0:
+                    bad.append({"index": gate.index, "measured": gate.counts_raw,
+                                "expected": expected})
+        elapsed = clock_s() - start
+        return {
+            "duration_s": elapsed,
+            "gates": n_gates,
+            "core_timer_wraps": int(elapsed // CORE_TIMER_WRAP_S),
+            "worst_abs_error_counts": worst,
+            "bad_gates": bad[:10],
+            "pass": not bad and n_gates > 0,
+        }
+
+    def run_ladder(self, rows, key, threshold=0.999):
+        """Walk a ladder of PWM geometries and find the smallest passing point.
+
+        rows are pwm_geometry() dicts; key is 'period_ns', 'high_ns' or
+        'low_ns'.
+        """
+        measured = [self.measure_point(r["roll"], r["config_a"]) for r in rows]
+        return {
+            "points": measured,
+            "smallest_passing_" + key: smallest_passing(measured, key, threshold),
+            "extra_edges": detect_extra_edges(measured),
+        }
+
+    # -- the whole thing --
+
+    def run(self, scope=SCOPE_QUICK, gate_s=0.1, rollover_s=ROLLOVER_DEFAULT_S):
+        """Run the tests implied by scope and return a structured result.
+
+        quick     Tests 1-2. Seconds. Validates the acquisition chain.
+        rollover  Tests 1-3. Adds ~210 s to cross CORE_TIMER's wrap.
+        full      Tests 1-6. Adds the period, high-time and low-time ladders,
+                  which is what measures min_high and min_low.
+        """
+        if scope not in SCOPES:
+            msg = "scope must be one of %s, got %r" % (list(SCOPES), scope)
+            raise LoopbackError(msg)
+
+        disable_conflicting_clocks(self.ljm, self.handle, self.clock)
+        self.counter.set_gate(gate_s)
+
+        results = {"scope": scope, "tests": {}, "measured": {}}
+        results["tests"]["plumbing"] = self.test_plumbing()
+        results["tests"]["gate_scaling"] = self.test_gate_scaling()
+
+        if scope in (SCOPE_ROLLOVER, SCOPE_FULL):
+            results["tests"]["rollover"] = self.test_rollover(rollover_s, gate_s=gate_s)
+
+        if scope == SCOPE_FULL:
+            self.counter.set_gate(gate_s)
+            period = self.run_ladder(frequency_ladder(self.divisor), "period_ns")
+            high = self.run_ladder(high_time_ladder(divisor=self.divisor), "high_ns")
+            low = self.run_ladder(low_time_ladder(divisor=self.divisor), "low_ns")
+            results["tests"]["frequency_ladder"] = period
+            results["tests"]["high_time_ladder"] = high
+            results["tests"]["low_time_ladder"] = low
+            results["measured"] = {
+                "min_period_ns": period["smallest_passing_period_ns"],
+                "min_high_ns": high["smallest_passing_high_ns"],
+                "min_low_ns": low["smallest_passing_low_ns"],
+            }
+            extra = (period["extra_edges"] + high["extra_edges"] + low["extra_edges"])
+            results["tests"]["extra_edges"] = {
+                "count": len(extra),
+                "max_ratio": max([p["ratio"] for p in extra], default=1.0),
+                "pass": not extra,
+            }
+
+        results["pass"] = all(
+            t.get("pass", True) for t in results["tests"].values() if isinstance(t, dict)
+        )
+        return results
+
 
 SIDECAR_SCHEMA = "t7_loopback_selftest/1"
 

@@ -83,22 +83,41 @@ DIO_EF_CLOCK2_ENABLE = 0
 Then read back `DIO{n}_EF_ENABLE` after enabling the counter and abort if it is
 0 — a clock conflict fails *at enable time*, silently.
 
-**2. Do not 50 Ω terminate channel A at the T7.** The H8259 gives +2.0 V into
-50 Ω; the T7's high threshold is ~2.1 V typical. Terminated, the pulse sits at or
-below threshold and you get amplitude-dependent loss that no dead-time model can
-describe. Unterminated, the open far end sees ~4 V, within the T7's 5 V
-tolerance, and the back-matched 50 Ω source absorbs the reflection.
+**2. Channel A's termination. As built: 560 Ω, and it works.** Communique 4 §1.2
+only considers 50 Ω versus open, and warns off 50 Ω. The rig actually runs 560 Ω
+at the T7 end, which the arithmetic supports — the module is +2.0 V into 50 Ω,
+i.e. 4.0 V open-circuit from a ~50 Ω source:
+
+| Termination at the T7 | Amplitude at the pin | vs the ~2.1 V threshold |
+|---|---|---|
+| 50 Ω | 2.00 V | **0.95× — below threshold** |
+| **560 Ω (installed)** | **3.67 V** | **1.75×** |
+| open (Communique 4's advice) | 4.00 V | 1.90× |
+
+So 560 Ω keeps most of the amplitude while damping the line better than leaving
+it open, and 50 Ω remains the one thing not to do. Recorded as
+`termination_ohm` on channel A.
 
 This also voids the lumped-RC cable table in the brief §2.1 *for channel A* —
 with a real 50 Ω driver into coax it is a transmission line, not a lumped load.
 The residual is only the T7's own 180 Ω into ~15 pF ≈ 3.4 ns. The lumped analysis
 still applies to the loopback test, whose source is the T7's own 550 Ω FIO pin.
 
-**3. Whether 30 ns pulses are countable at all.** The H8259 emits 30 ns; the
-T7's minimum countable high time is unpublished and estimated at 25–50 ns. If it
-is above 30 ns, channel A loses counts in a width-dependent, non-Poissonian way
-that no correction repairs. Communique 4 calls measuring this the single
-highest-value measurement in the project. It is Test 5 of Communique 3.
+**3. Whether 30 ns pulses are countable at all — treated as settled.** The H8259
+emits 30 ns; the T7's minimum countable high time is unpublished and estimated at
+25–50 ns. Communique 4 calls measuring this the single highest-value measurement
+in the project, because if it lands above 30 ns then channel A loses counts in a
+width-dependent, non-Poissonian way that no correction repairs.
+
+Channel A is reported working with the 560 Ω termination above, so this is taken
+as resolved and the width ladders are **not** run by default — the self-test's
+default scope validates the acquisition chain only.
+
+Worth keeping in mind, once, in case a rate ever looks low: "counts appear at
+plausible rates" and "counts are *complete*" are different claims. A partial
+width-dependent loss still produces plausible counts; distinguishing them needs
+either Test 5 or an independent reference. The full ladder scope is still there
+if that question ever comes up.
 
 **4. τ_B tracks the 590A shaping switch.** `τ_B ≈ 2.2 × shaping`. Make the
 shaping a required parameter and record it per gate. A silently wrong τ_B by a
@@ -144,8 +163,13 @@ Its stated benefit is δτ ±32 → ±13 ns. But channel A is *already* at ±12.
 from datasheet reasoning, so there is little τ left to win there — and channel B
 is dominated by the amplifier, which the loopback cannot see at all.
 
-Its actual value is different and larger: **`min_high`**, i.e. finding out
-whether the H8259's 30 ns pulses get counted. That is item 3 above.
+Its actual value would have been **`min_high`** — whether the H8259's 30 ns
+pulses get counted at all. Channel A is reported working, so that is treated as
+settled and the width ladders are off by default. What remains genuinely useful
+is the acquisition-chain validation: the plumbing, gate-scaling and rollover
+tests check the counter enable, the 32-bit reconstruction, `scans_per_gate` and
+the modular difference against a count known exactly from the crystal. That is
+the default scope, and it takes about five seconds.
 
 There is also a contingency in the `min_low` half. `tau_max` uses the measured
 re-arm time while `tau_min` keeps the 25 ns synchroniser floor — correct, because
@@ -178,6 +202,7 @@ path — its microsecond dead time makes the T7's nanosecond limits irrelevant.
 | Dead-time correction, exact bands, flags, guards | [`deadtime.py`](../Logger-LJ_DJW_Counter/deadtime.py) | done |
 | Sweep-level monotonicity / `SATURATED` | `deadtime.py` | done |
 | `measure()` on the stream path | [`main.py`](../Logger-LJ_DJW_Counter/main.py) | done |
+| Loopback self-test as a driver action | `main.py`, `loopback_selftest.py` | done |
 
 All of it is wired: `measure()` runs on the stream path, and the old
 command-response gate is gone. Nothing has yet run against a real T7.

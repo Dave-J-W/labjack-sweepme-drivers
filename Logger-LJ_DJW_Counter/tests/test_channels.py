@@ -176,9 +176,17 @@ except ch.ChannelError as exc:
     check("unknown model refused", "unknown dead-time model" in str(exc))
 
 print("\n[9] channel A's requirements are recorded where they matter")
-check("A carries the do-not-terminate warning",
-      "50-ohm-terminate" in a["notes"] or "50-ohm" in a["notes"], a["notes"][:60])
+# as built: 560 ohm, giving 3.67 V at the pin against a ~2.1 V threshold. 50 ohm
+# would give exactly 2.0 V, just under, which is the one thing not to do.
+check("A records its 560 ohm termination", a["termination_ohm"] == 560,
+      a.get("termination_ohm"))
+check("A still warns off 50 ohm", "50 ohm" in a["notes"], a["notes"][-80:])
+check("A quotes the resulting pin amplitude", "3.67 V" in a["notes"], a["notes"][-80:])
 check("A notes that the T7 dominates tau", "T7 re-arm" in a["notes"])
+# 4.0 V open-circuit from a ~50 ohm source through 560 ohm
+check("the arithmetic behind it holds",
+      abs(4.0 * 560 / (50 + 560) - 3.672) < 0.01)
+check("and 50 ohm really would sit below threshold", 4.0 * 50 / (50 + 50) < 2.1)
 check("B notes the paralyzable turnover", "turns over" in b["notes"])
 check("B requires integral mode", b["requires"].get("590A_mode") == "integral",
       b["requires"])

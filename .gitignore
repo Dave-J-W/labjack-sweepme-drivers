@@ -17,3 +17,6 @@ Thumbs.db
 # SweepMe! / local run artefacts
 *.log
 *.sweepme
+
+# Sidecars written by the loopback self-test action
+loopback_selftest_*.json

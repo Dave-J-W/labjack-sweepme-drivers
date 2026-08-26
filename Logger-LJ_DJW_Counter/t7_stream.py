@@ -365,6 +365,24 @@ class StreamCounter:
 
     # -- reading --
 
+    def set_gate(self, gate_s):
+        """Change the gate length without restarting the stream.
+
+        Only arithmetic: the scan rate is unchanged, so this just changes how
+        many scans are differenced. Gates longer than one read simply accumulate
+        across reads, and gates shorter than one read yield several per read.
+        Used by the loopback self-test's gate-scaling ladder, where restarting
+        the stream at every point would be both slower and less faithful to the
+        production path.
+        """
+        if self.scan_rate_actual is None:
+            msg = "gate length can only be changed once the stream has started"
+            raise StreamError(msg)
+        self.gate_s = float(gate_s)
+        self.scans_per_gate = scans_per_gate_for(self.gate_s, self.scan_rate_actual)
+        self.reset_gate_boundary()
+        return self.scans_per_gate
+
     def reset_gate_boundary(self):
         """Drop carried scans so the next gate starts from the next scan read.
 
