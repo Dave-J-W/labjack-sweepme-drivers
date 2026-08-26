@@ -110,9 +110,16 @@ to the upstream `Logger-Labjack_T-Series-ADC` driver. All local change is in
 `main.py`:
 
 - `# Type: Logger` in place of upstream's `# Type: Switch`, and the same
-  correction in the class docstring. Upstream carries that copy-paste in both its
-  ADC and Counter drivers; 69 files in the upstream tree use `# Type: Logger`,
-  which is the correct value for a driver implementing `measure()` / `call()`.
+  correction in the class docstring. Upstream carries `# Type: Switch` in both
+  its ADC and Counter drivers.
+
+  Treat that header as documentation, not as a switch the loader reads. It is
+  demonstrably unmaintained upstream in both directions: `Switch-PC_Midi` and
+  `Switch-Keithley_2700` both declare `# Type: Logger`. What actually determines
+  the module a driver belongs to is the folder-name prefix, and what it really
+  is can be read off the semantic functions it implements — `measure()` and
+  `call()` here, which is Logger behaviour, not Switch. The header is corrected
+  so it agrees with both.
 - An attribution line naming the 2023-11-01 base revision.
 - Cosmetic comments on the GUI-parameter headings, and some whitespace.
 
