@@ -29,7 +29,9 @@ html_driver_descript = f"""
     <p><b>T7 only.</b> Requires the {ljm_hyperlink} and T7 firmware 1.0071 or newer for
     streamable CORE_TIMER; 1.0283 or newer recommended.</p>
 
-    <p>Inputs:</p>
+    <p>Inputs. <b>Three fields take data;</b> everything under an <i>Advanced</i>
+    heading is an override with a default that is correct for this rig as wired,
+    and none of them has to be touched.</p>
     <ul>
     <li><b>Channel</b> - selects the detector chain, and with it the counter pin, the dead
     time and the correction model. Exactly one channel counts at a time.
@@ -45,33 +47,70 @@ html_driver_descript = f"""
       TAU_BAND_PAST_BREAKEVEN, and the expected shortfall appears in the
       loss_expected column. Work below ~10 kcps, where it is under 1 %.</li>
     </ul></li>
-    <li><b>Gate time in s</b> - integration time per point. Each measurement spans about
-    twice this: one gate is discarded so that the measured gate lies wholly inside the
-    settled dwell.</li>
-    <li><b>Gates to average</b> - gates per reported point. Gate time is capped at
-    1 s, so build a long integration here rather than by lengthening the gate: the
-    statistics are the same and the spread across gates becomes a free check on tau
-    and the wiring. Above 1 this adds <b>fano_measured</b> and
-    <b>fano_predicted</b> columns. Dead time makes counting sub-Poissonian with
-    Fano factor (1 - m*tau)^2, so agreement is reassuring and <i>excess</i> variance
-    flags double counting, afterpulsing or a drifting source. The test is one-sided
-    - a deficit means nothing - and it will not flag below 10 gates, because the
-    relative error of a variance from K samples is sqrt(2/(K-1)), 71 % at K = 5.
-    Do not average five gates and conclude the check passed.</li>
+    <li><b>Counting time in s</b> - total integration per reported point, and the
+    only timing number needed. It is split into a gate length and a number of
+    gates automatically: as many gates as it takes to keep each one under the 1 s
+    cap, aiming at 20 so the variance diagnostic has something to work with, and
+    at least ten scans per gate so the scan quantisation stays negligible. The
+    product is exactly the counting time asked for, and the split is recorded in
+    the data file. The default 1 s becomes twenty 50 ms gates.
+    <br/>Wall clock is about <b>(1 + 1/K) x the counting time</b> for a K-gate
+    plan - one priming read per point re-establishes the gate boundary after the
+    settling is discarded, and it is paid once per point rather than once per
+    gate. That is ~1.05 s for the 1 s default, and 2x only for a single gate.
+    <b>initialize()</b> prints the plan and the figure.</li>
+    <li><b>Simple mode</b> - on, the counting time governs and the three
+    <i>Advanced - gate timing</i> fields are ignored entirely (so a stale value
+    left in one of them cannot block a measurement). Off, the gate time and the
+    number of gates are taken from those fields verbatim and the counting time is
+    ignored.</li>
+    </ul>
+
+    <p><i>Advanced - gate timing.</i> Read only when <b>Simple mode</b> is off,
+    except the scan rate, which governs in both.</p>
+    <ul>
+    <li><b>Gate time in s</b> - integration time per gate, capped at 1 s.</li>
+    <li><b>Gates to average</b> - gates per reported point. Above 1 this adds
+    <b>fano_measured</b> and <b>fano_predicted</b> columns. Dead time makes
+    counting sub-Poissonian with Fano factor (1 - m*tau)^2, so agreement is
+    reassuring and <i>excess</i> variance flags double counting, afterpulsing or
+    a drifting source. The test is one-sided - a deficit means nothing - and it
+    will not flag below 10 gates, because the relative error of a variance from K
+    samples is sqrt(2/(K-1)), 71 % at K = 5. Do not average five gates and
+    conclude the check passed.</li>
     <li><b>Scan rate in Hz</b> - stream scan rate. 1000 Hz is 4 ksamples/s, 4 % of the
     T7's budget, and re-bins to any multiple of 1 ms afterwards. The rate the device
-    actually achieves is read back and used.</li>
+    actually achieves is read back and used. In simple mode this is what bounds
+    how finely the counting time can be diced.</li>
+    </ul>
+
+    <p><i>Advanced - signal path.</i> Describes channel B's electronics. The
+    defaults are the 590A as installed.</p>
+    <ul>
+    <li><b>Front end</b> - channel B's electronics. Leave as configured for the installed
+    590A. The 9302's figures come from its manual; the Stanford SR400 entry is still
+    <b>provisional</b> and needs the opt-in below.</li>
+    <li><b>Shaping time in us</b> - the shaping switch position, defaulting to the
+    shortest. tau is about 2.2x the shaping time, so this is worth matching to the
+    front panel - but with the correction withheld on channel B it moves only the
+    advisory <b>tau_used_s</b>, <b>loss_expected</b> and <b>m_tau_max</b> columns,
+    no reported rate. It regains teeth if <b>Dead-time model</b> is forced to
+    <i>type2</i>, where it arms the ambiguity guard and the shortest setting is
+    the most permissive. Ignored for front ends without a shaping control, so it
+    is inert on channel A and on the 9302.</li>
+    <li><b>Pulse width at the T7 in ns</b>, <b>Pulse amplitude at the T7 in V</b> -
+    what the counter pin actually sees, when that is not what the front end
+    emits: a pulse stretcher, a NIM-&gt;TTL converter, a figure read off a manual
+    this driver's table does not have. Leave them as configured to take the front
+    end's own. Two fields rather than one because the two fixes are separate - a
+    one-shot solves the width, a converter solves the level, and fitting one does
+    not imply the other. A raw ORTEC 9302 needs both and is refused until they
+    are stated; with a 100 ns stretcher fitted, tau becomes 137 ns and type I by
+    construction.</li>
     <li><b>Dead-time model</b> - leave as configured to take the channel's own
     model, which on channel B means the correction is withheld. Setting
     <i>type2</i> explicitly overrides that, and the gate stays flagged so the
     data records that it was corrected outside break-even.</li>
-    <li><b>Front end</b> - channel B's electronics. Leave as configured for the installed
-    590A. The 9302's figures come from its manual; the Stanford SR400 entry is still
-    <b>provisional</b> and needs the opt-in below.</li>
-    <li><b>590A shaping in us</b> - the shaping switch position. <b>This must match the
-    hardware, and has no default:</b> tau is about 2.2x the shaping time, so a wrong
-    setting scales every rate on channel B and nothing in the data would look wrong.
-    Ignored for front ends without a shaping control.</li>
     <li><b>Allow provisional tau</b> - required to select a front end whose dead time is
     unconfirmed, which today means only the SR400. Every gate is then flagged, so the
     data stays identifiable.</li>
@@ -89,7 +128,9 @@ html_driver_descript = f"""
     <ul>
     </ul>
 
-    <p>Loopback self-test inputs - see the action below:</p>
+    <p><i>Advanced - loopback self-test.</i> Inputs to the
+    <b>run_loopback_selftest</b> action below; they have no effect on a
+    measurement. The defaults are the ones to start with.</p>
     <ul>
     <li><b>Self-test PWM pin</b> - which output drives the test signal. FIO0 is on the
     screw terminals and is the easiest jumper to the DB15 counter pins. Only FIO0 and

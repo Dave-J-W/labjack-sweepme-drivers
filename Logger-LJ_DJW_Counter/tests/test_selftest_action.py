@@ -122,6 +122,10 @@ def gui_params(mod, **overrides):
         if isinstance(value, list):
             params[key] = value[0]
     params["Port"] = "T7:SN470012345"
+    # The self-test reuses the measurement's gate, so pin it explicitly rather
+    # than letting simple mode derive one: what is under test here is the
+    # loopback, not the gate planner.
+    params["Simple mode"] = False
     # the fake serves reads instantly, so a real 210 s rollover loop would
     # just spin. The duration is a GUI parameter precisely so it can be cut.
     params["Self-test rollover in s"] = 0.2
@@ -301,7 +305,7 @@ def main():
     print("\n[8] channel B uses Clock1, and only needs the acquisition check")
     fakeb = FakePWMDevice()
     dev = make_device(mod, base, fakeb, Channel="B_R7154_590A",
-                      **{"590A shaping in us": "0.5"})
+                      **{"Shaping time in us": "0.5"})
     summary = dev.run_loopback_selftest()
     check("passes on channel B", "self-test PASS" in summary, summary[:80])
     check("counter was CIO1", any(n == "DIO17_EF_INDEX" for n, _ in fakeb.writes))

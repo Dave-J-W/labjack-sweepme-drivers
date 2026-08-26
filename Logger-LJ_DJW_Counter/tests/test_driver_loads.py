@@ -98,8 +98,10 @@ def main():
 
     print("\n[5] the GUI fields the stream path needs")
     gui = dev.set_GUIparameter()
-    for field in ("Channel", "Gate time in s", "Scan rate in Hz", "Dead-time model",
-                  "Front end", "590A shaping in us", "Allow provisional tau"):
+    for field in ("Channel", "Counting time in s", "Simple mode", "Gate time in s",
+                  "Gates to average", "Scan rate in Hz", "Dead-time model",
+                  "Front end", "Shaping time in us", "Allow provisional tau",
+                  "Pulse width at the T7 in ns", "Pulse amplitude at the T7 in V"):
         check("declares %r" % field, field in gui)
     check("Channel offers both detector chains",
           set(gui["Channel"]) == {"A_H8259", "B_R7154_590A"}, gui["Channel"])
@@ -107,18 +109,59 @@ def main():
           set(gui["Front end"]) >= {"ORTEC_590A", "ORTEC_9302", "SRS_SR400"},
           gui["Front end"])
     check("shaping offers the switch positions",
-          gui["590A shaping in us"][1:] == ["0.5", "1.5", "3.0"],
-          gui["590A shaping in us"])
-    # no usable default: tau_B is 2.2x the shaping, so a silently wrong value
-    # scales every corrected rate on channel B
-    check("and the first option is not a usable value",
-          gui["590A shaping in us"][0] not in ("0.5", "1.5", "3.0"),
-          gui["590A shaping in us"][0])
+          gui["Shaping time in us"] == ["0.5", "1.5", "3.0"],
+          gui["Shaping time in us"])
+    # It used to have no usable default and blocked acquisition. Communique 6
+    # withheld channel B's correction, so the shaping now scales only the
+    # advisory columns -- not a reason to refuse to take data, especially on a
+    # channel whose front end is expected to change.
+    check("and the shortest is the default",
+          gui["Shaping time in us"][0] == "0.5", gui["Shaping time in us"][0])
     check("provisional tau is off by default", gui["Allow provisional tau"] is False)
 
-    # the command-response parameters are gone on purpose
+    print("\n[5a] the simple path: three fields, then advanced overrides")
+    # every advanced field is below its heading, so ordering carries the meaning
+    order = list(gui)
+    check("Channel, counting time and the mode switch come first",
+          order[:4] == ["Acquisition", "Channel", "Counting time in s", "Simple mode"],
+          order[:4])
+    for heading in ("Advanced - gate timing", "Advanced - signal path",
+                    "Advanced - loopback self-test"):
+        check("%r is a section heading" % heading,
+              heading in gui and gui[heading] is None, gui.get(heading, "missing"))
+    for field, heading in (("Gate time in s", "Advanced - gate timing"),
+                           ("Gates to average", "Advanced - gate timing"),
+                           ("Scan rate in Hz", "Advanced - gate timing"),
+                           ("Front end", "Advanced - signal path"),
+                           ("Shaping time in us", "Advanced - signal path"),
+                           ("Dead-time model", "Advanced - signal path"),
+                           ("Self-test PWM pin", "Advanced - loopback self-test")):
+        check("%r sits below %r" % (field, heading),
+              order.index(field) > order.index(heading),
+              (order.index(field), order.index(heading)))
+    check("simple mode is on by default", gui["Simple mode"] is True)
+    check("and the counting time is a plain number, not a dropdown",
+          isinstance(gui["Counting time in s"], float) and gui["Counting time in s"] > 0,
+          gui["Counting time in s"])
+    # the whole point: the counting time is what governs, and it is derived into
+    # a gate and a gate count that never appear in the GUI at all
+    ts = sys.modules[DRIVER_NAME + ".t7_stream"]
+    gate_s, n_gates = ts.plan_gates(gui["Counting time in s"], gui["Scan rate in Hz"])
+    check("the default counting time derives a legal gate",
+          0 < gate_s <= ts.MAX_GATE_S and n_gates >= 1, (gate_s, n_gates))
+    check("and enough gates for the variance diagnostic to mean something",
+          n_gates >= mod.FANO_MIN_USEFUL_GATES, n_gates)
+
+    print("\n[5b] the two signal-path overrides default to the front end's own")
+    for field in ("Pulse width at the T7 in ns", "Pulse amplitude at the T7 in V"):
+        check("%r defaults to the front end" % field, gui[field] == mod.FROM_FRONTEND,
+              gui[field])
+
+    # the command-response parameters are gone on purpose, and so is the shaping
+    # field's old 590A-specific name -- channel B's front end is expected to change
     for gone in ("Counter read pins", "Count time s", "Correct counting to Hz",
-                 "Bus time correction in s", "Override clock"):
+                 "Bus time correction in s", "Override clock",
+                 "590A shaping in us"):
         check("%r no longer offered" % gone, gone not in gui)
 
     print("\n[6] what replaced them")

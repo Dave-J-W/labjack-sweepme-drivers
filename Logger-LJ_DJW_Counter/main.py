@@ -84,18 +84,36 @@ loopback = load_source(driver_name + ".loopback_selftest",
 # to duplicate the per-channel defaults.
 FROM_CHANNEL = "as configured"
 
-# No usable default. Communique 5 section 3: tau_B is about 2.2x the shaping
-# time, so a shaping value that is silently wrong scales every corrected rate on
-# channel B by up to 3x, and nothing in the data looks wrong. A parameter that
-# blocks acquisition cannot be silently wrong; one defaulting to 0.5 can.
-SHAPING_UNSET = "-- set to match the 590A --"
-SHAPING_OPTIONS = [SHAPING_UNSET, "0.5", "1.5", "3.0"]
+# Same idea for the two signal-path overrides, which are text fields rather than
+# dropdowns because the value is a number the user reads off a manual or a
+# one-shot's timing resistor, not a choice from a list.
+FROM_FRONTEND = "as configured"
 
-# Gates beyond about a second are not supported: LJM's host-side buffering
-# becomes the limit and it has not been characterised here. Communique 5 section 3
-# prefers averaging many short gates anyway -- same statistics, and the variance
-# across gates can then be compared against the Fano factor (1 - m*tau)^2.
-MAX_GATE_S = 1.0
+# The shaping switch positions, shortest first -- and the shortest is the
+# default, deliberately.
+#
+# An earlier revision made this a parameter with no default that blocked
+# acquisition until it was set, on the grounds that tau_B is about 2.2x the
+# shaping time so a wrong value scales every corrected rate on channel B. That
+# reasoning does not survive Communique 6: channel B's tau band is 127 % of
+# nominal at *every* shaping setting, which is past the break-even in
+# channels.correction_is_beneficial(), so the correction is withheld and the raw
+# rate is reported. The shaping therefore scales no corrected rate at all -- only
+# the advisory tau_used_s, loss_expected and m_tau_max columns. It regains teeth
+# when the model is forced back to type2, where it arms the ambiguity guard, and
+# there the shortest setting is the *loosest* guard -- which is why initialize()
+# says out loud which value it is working with.
+#
+# Blocking acquisition on a parameter that only qualifies the diagnostics, on a
+# rig whose channel B front end is expected to change, is the wrong trade.
+SHAPING_OPTIONS = ["%.1f" % s for s in channels.SELECTABLE_SHAPING_US]
+
+# The gate cap lives with the acquisition arithmetic that enforces it.
+MAX_GATE_S = t7_stream.MAX_GATE_S
+
+# Simple mode's default. One second per point is the usual photon-counting
+# starting point, and plan_gates() turns it into 20 gates of 50 ms.
+DEFAULT_COUNTING_TIME_S = 1.0
 
 # Extra columns that only exist when several gates are averaged: with one gate
 # there is no spread to measure, and two permanently-NaN columns would be noise.
@@ -121,12 +139,37 @@ SCOPE_OPTIONS = {
 
 CABLE_OPTIONS = ["short_jumper", "production"]
 
+# Spellings of "leave it alone" accepted in the two signal-path text fields.
+# Blank counts, because clearing a field is the obvious way to say nothing.
+FROM_FRONTEND_SPELLINGS = ("", FROM_FRONTEND, "as frontend", "auto", "default", "-")
+
+
 # Streamable timer registers and STREAM_DATA_CAPTURE_16 were added in T7 firmware
 # 1.0071, so the whole gating scheme depends on it. The command-response driver
 # this replaces never streamed, so this requirement was never exercised before --
 # worth checking rather than discovering as mysteriously wrong counts.
 FIRMWARE_MIN_STREAM_TIMERS = 1.0071
 FIRMWARE_RECOMMENDED = 1.0283
+
+
+def _optional_float(value, field):
+    """A text field that may say "as configured" instead of a number.
+
+    Anything unparseable raises rather than being read as "as configured": a
+    typo in a field that silently means "ignore me" would change the composed
+    tau, and nothing in the data would show for it.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text.lower() in FROM_FRONTEND_SPELLINGS:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        msg = (f"{field}: expected a number or {FROM_FRONTEND!r}, got {text!r}. "
+               "Clear the field to take the value from the front end.")
+        raise ValueError(msg) from None
 
 
 class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
@@ -156,26 +199,48 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         self.stream = None
         self.channel_spec = None
         self.results = []
+        self.simple_mode = True
+        self.counting_time_s = DEFAULT_COUNTING_TIME_S
         self.gates_to_average = 1
+        self.presented_width_s = None
+        self.presented_amplitude_v = None
         self.last_correction = None
         self.last_fano = None
 
     def set_GUIparameter(self):
+        """Three fields at the top; everything else is an override below them.
 
+        SweepMe! renders these in insertion order and has no collapsible
+        sections, so "advanced" is expressed by ordering and by labelling: the
+        three fields a measurement actually needs come first, and every field
+        below the first Advanced heading has a default that is correct for this
+        rig as wired. None of them has to be touched to take data.
+        """
         GUIparameter = {
             "Acquisition": None,
             "Channel": list(channels.channel_names()),
+            "Counting time in s": DEFAULT_COUNTING_TIME_S,
+            "Simple mode": True,
+            " ": None,
+            # Unchecking "Simple mode" hands the gate and the averaging to the
+            # first two of these instead of deriving them. They are read only in
+            # that case, so a stale or nonsensical value left in either cannot
+            # block a simple-mode measurement. The scan rate is read in both
+            # modes -- in simple mode it bounds how finely plan_gates() may dice.
+            "Advanced - gate timing": None,
             "Gate time in s": 0.1,
             "Gates to average": 1,
             "Scan rate in Hz": 1000.0,
-            " ": None,
-            "Dead time": None,
-            "Dead-time model": [FROM_CHANNEL, "none", "type1", "type2"],
-            "Front end": [FROM_CHANNEL] + list(channels.frontend_names()),
-            "590A shaping in us": SHAPING_OPTIONS,
-            "Allow provisional tau": False,
             "  ": None,
-            "Loopback self-test": None,
+            "Advanced - signal path": None,
+            "Front end": [FROM_CHANNEL] + list(channels.frontend_names()),
+            "Shaping time in us": SHAPING_OPTIONS,
+            "Pulse width at the T7 in ns": FROM_FRONTEND,
+            "Pulse amplitude at the T7 in V": FROM_FRONTEND,
+            "Dead-time model": [FROM_CHANNEL, "none", "type1", "type2"],
+            "Allow provisional tau": False,
+            "   ": None,
+            "Advanced - loopback self-test": None,
             "Self-test PWM pin": PWM_PIN_OPTIONS,
             "Self-test scope": list(SCOPE_OPTIONS),
             "Self-test cable": CABLE_OPTIONS,
@@ -200,29 +265,51 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
             raise ValueError(msg)
 
         self.channel_name = parameter["Channel"]
-        self.gate_s = float(parameter["Gate time in s"])
-        self.gates_to_average = int(parameter["Gates to average"])
-        if self.gates_to_average < 1:
-            msg = "Gates to average must be at least 1"
-            raise ValueError(msg)
+
+        # The scan rate governs in both modes: in simple mode it is what bounds
+        # how finely the counting time can be diced.
         self.scan_rate_hz = float(parameter["Scan rate in Hz"])
-        if self.gate_s <= 0:
-            msg = "Gate time must be positive"
-            raise ValueError(msg)
-        if self.gate_s > MAX_GATE_S:
-            msg = (f"Gate time {self.gate_s} s exceeds the {MAX_GATE_S} s limit. Long "
-                   "gates put LJM's host-side buffering in the way, which is not "
-                   "characterised here. For a long integration, average many short "
-                   "gates instead -- the statistics are the same, and the spread "
-                   "across gates can then be checked against the Fano factor.")
-            raise ValueError(msg)
         if self.scan_rate_hz <= 0:
             msg = "Scan rate must be positive"
             raise ValueError(msg)
-        if self.gate_s * self.scan_rate_hz < 1:
-            msg = (f"A {self.gate_s} s gate at {self.scan_rate_hz} Hz is less than one "
-                   "scan. Raise the scan rate or lengthen the gate.")
-            raise ValueError(msg)
+
+        self.simple_mode = bool(parameter["Simple mode"])
+        if self.simple_mode:
+            self.counting_time_s = float(parameter["Counting time in s"])
+            if self.counting_time_s <= 0:
+                msg = "Counting time must be positive"
+                raise ValueError(msg)
+            if self.counting_time_s * self.scan_rate_hz < 1:
+                msg = (f"A {self.counting_time_s} s counting time at "
+                       f"{self.scan_rate_hz} Hz is less than one scan, so there is no "
+                       "gate to take. Lengthen the counting time, or raise the scan "
+                       "rate under Advanced - gate timing.")
+                raise ValueError(msg)
+            # Everything under Advanced - gate timing is derived, not read; a
+            # value left there from an earlier manual run cannot block this.
+            self.gate_s, self.gates_to_average = t7_stream.plan_gates(
+                self.counting_time_s, self.scan_rate_hz)
+        else:
+            self.gate_s = float(parameter["Gate time in s"])
+            self.gates_to_average = int(parameter["Gates to average"])
+            if self.gates_to_average < 1:
+                msg = "Gates to average must be at least 1"
+                raise ValueError(msg)
+            if self.gate_s <= 0:
+                msg = "Gate time must be positive"
+                raise ValueError(msg)
+            if self.gate_s > MAX_GATE_S:
+                msg = (f"Gate time {self.gate_s} s exceeds the {MAX_GATE_S} s limit. Long "
+                       "gates put LJM's host-side buffering in the way, which is not "
+                       "characterised here. For a long integration, average many short "
+                       "gates instead -- the statistics are the same, and the spread "
+                       "across gates can then be checked against the Fano factor.")
+                raise ValueError(msg)
+            if self.gate_s * self.scan_rate_hz < 1:
+                msg = (f"A {self.gate_s} s gate at {self.scan_rate_hz} Hz is less than one "
+                       "scan. Raise the scan rate or lengthen the gate.")
+                raise ValueError(msg)
+            self.counting_time_s = self.gate_s * self.gates_to_average
 
         frontend = parameter["Front end"]
         self.frontend = None if frontend == FROM_CHANNEL else frontend
@@ -233,9 +320,24 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
 
         # Shaping only applies to a front end that has a shaping control, and
         # channels.resolve() rejects it otherwise, so only pass it on when the
-        # selected front end actually wants it.
-        shaping_choice = parameter["590A shaping in us"]
-        self.shaping_us = None if shaping_choice == SHAPING_UNSET else float(shaping_choice)
+        # selected front end actually wants it. It always has a value now -- see
+        # SHAPING_OPTIONS for why the shortest setting is a defensible default.
+        self.shaping_us = float(parameter["Shaping time in us"])
+
+        # What the T7 pin actually sees, when that is not what the front end
+        # emits: a pulse stretcher, a NIM->TTL converter, a width read off a
+        # manual this table does not have. Two fields rather than one because the
+        # two fixes are separate -- a one-shot solves the width, a converter
+        # solves the level, and fitting one does not imply the other.
+        width_ns = _optional_float(parameter["Pulse width at the T7 in ns"],
+                                   "Pulse width at the T7 in ns")
+        self.presented_width_s = None if width_ns is None else width_ns * 1e-9
+        self.presented_amplitude_v = _optional_float(
+            parameter["Pulse amplitude at the T7 in V"],
+            "Pulse amplitude at the T7 in V")
+        if self.presented_width_s is not None and self.presented_width_s <= 0:
+            msg = "Pulse width at the T7 must be positive"
+            raise ValueError(msg)
 
         self.selftest_pwm_dio = int(parameter["Self-test PWM pin"].replace("FIO", ""))
         self.selftest_scope = SCOPE_OPTIONS[parameter["Self-test scope"]]
@@ -266,8 +368,14 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
             "frontend": self.channel_spec.get("frontend"),
             "deadtime_model": self.channel_spec["deadtime_model"],
             "tau_nom_s": self.channel_spec["tau_nom_s"],
+            # Both the counting time and the split it was diced into: a file that
+            # records only one of them cannot be re-binned or compared.
+            "counting_time_s": self.counting_time_s,
             "gate_s": self.gate_s,
+            "gates_averaged": self.gates_to_average,
+            "simple_mode": self.simple_mode,
             "scan_rate_hz": self.scan_rate_hz,
+            "shaping_us": self.channel_spec.get("shaping_us"),
         })
 
     def _resolve_channel(self):
@@ -277,17 +385,22 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         wants_shaping = bool(
             fe_name and channels.get_frontend(fe_name)["shaping_scalable"]
         )
-        if wants_shaping and self.shaping_us is None:
-            msg = ("Set '590A shaping in us' to match the amplifier's front-panel "
-                   "switch. tau is about 2.2x the shaping time, so a wrong value "
-                   "scales every corrected rate on this channel and nothing in the "
-                   "data would look wrong. There is deliberately no default.")
-            raise ValueError(msg)
+
+        # channels.resolve() rejects both overrides on a channel with no
+        # selectable front end, so they are only passed where they mean something.
+        overrides = {}
+        if fe_name is not None:
+            if self.presented_width_s is not None:
+                overrides["presented_width_s"] = self.presented_width_s
+            if self.presented_amplitude_v is not None:
+                overrides["presented_amplitude_v"] = self.presented_amplitude_v
+
         spec = channels.resolve(
             name,
             shaping_us=self.shaping_us if wants_shaping else None,
             frontend=self.frontend,
             allow_provisional=self.allow_provisional,
+            **overrides,
         )
         if self.model_override:
             spec["deadtime_model"] = self.model_override
@@ -300,13 +413,18 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         spec = self.channel_spec
 
         self._check_firmware()
+        self._report_timing_plan()
+        self._report_shaping(spec)
 
         if spec.get("t7_input_ok") is False:
             problems = "; ".join(spec.get("t7_input_problems", []))
             msg = (f"Front end {spec.get('frontend')} cannot drive a T7 counter input "
                    f"as configured: {problems}. This is a wiring problem, not a "
                    "correctable one -- the loss it causes is amplitude- or "
-                   "width-dependent and no dead-time model describes it.")
+                   "width-dependent and no dead-time model describes it. If the "
+                   "hardware that fixes it is already fitted -- a pulse stretcher, a "
+                   "NIM->TTL converter -- state what the T7 pin actually sees under "
+                   "Advanced - signal path and this check will use that instead.")
             raise ValueError(msg)
 
         if "PROVISIONAL_TAU" in spec.get("config_flags", ()):
@@ -317,6 +435,65 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
                 "dead-time parameters. Every gate will carry PROVISIONAL_TAU. "
                 "Confirm against the datasheet before trusting a corrected rate."
             )
+
+    def _report_timing_plan(self):
+        """Say what the counting time was turned into, once per branch.
+
+        Simple mode derives the gate and the gate count, so they are not visible
+        anywhere in the GUI. The wall-clock figure is included because it is not
+        quite the counting time: one priming read per point re-establishes the
+        opening edge that the boundary reset discarded, so a point costs K + 1
+        gates of wall clock for K gates of counting. That is 5 % at the default
+        twenty gates and 100 % at one, which is a large enough range to be worth
+        printing rather than assuming.
+        """
+        if not self.simple_mode:
+            return
+        wall_s = self.counting_time_s * (1.0 + 1.0 / self.gates_to_average)
+        note = ("%s: %.4g s counting time -> %d gate%s of %.4g s at %.0f Hz. "
+                "Each point takes about %.4g s of wall clock: one extra gate per "
+                "point primes the boundary after the settling is discarded."
+                % (self.shortname, self.counting_time_s, self.gates_to_average,
+                   "" if self.gates_to_average == 1 else "s", self.gate_s,
+                   self.scan_rate_hz, wall_s))
+        if self.gates_to_average == 1:
+            note += (" One gate, so there is no spread to measure and no variance "
+                     "diagnostic. Lengthen the counting time to get one.")
+        elif self.gates_to_average < FANO_MIN_USEFUL_GATES:
+            note += (" Under %d gates the variance diagnostic reports but cannot "
+                     "conclude anything, so it will not flag."
+                     % FANO_MIN_USEFUL_GATES)
+        self._notify(note)
+
+    def _report_shaping(self, spec):
+        """Say which shaping the dead time was scaled by, when one applies.
+
+        The GUI defaults to the shortest switch position rather than blocking on
+        it, which is defensible only because of what the shaping does and does
+        not reach:
+
+          * with the correction withheld -- channel B as shipped -- it scales
+            tau_used_s, loss_expected and m_tau_max, all advisory. No reported
+            rate moves.
+          * with the model forced to type2, it also sets the ambiguity guard,
+            which is armed from tau_max. The shortest setting gives the largest
+            turnover and hence the *loosest* guard, so understating the shaping
+            there is the one case that can let a bad gate through.
+        """
+        shaping = spec.get("shaping_us")
+        if shaping is None:
+            return
+        note = ("%s: front end %s dead time scaled to the %.1f us shaping setting "
+                "(tau_nom %.2f us). Check it against the front-panel switch."
+                % (self.shortname, spec.get("frontend"), shaping,
+                   spec["tau_nom_s"] * 1e6))
+        if spec.get("deadtime_model") == "type2":
+            note += (" The ambiguity guard is armed from tau_max, so a shaping "
+                     "shorter than the hardware's makes that guard too permissive.")
+        else:
+            note += (" No corrected rate depends on it here -- only "
+                     "tau_used_s, loss_expected and m_tau_max.")
+        self._notify(note)
 
     def configure(self):
         """Enable the counter and start streaming.
@@ -360,19 +537,35 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
                 self.stream = None
 
     def _measure_one_gate(self):
-        """Acquire one gate and correct it.
+        """One gate, with the boundary reset first so it lies inside this dwell.
 
-        The gate boundary is reset first so the gate lies wholly inside this
-        sweep point: the stream runs continuously, so anything already buffered
-        spans the settling after the last change. That costs one extra read --
-        a gate needs the scan at both edges -- so a measurement spans about two
-        gate times, one measured and one discarded.
+        Use this for a gate that has to start *after* something changed -- the
+        first gate of a sweep point, or either side of the attenuator move in
+        verify_deadtime_branch. It costs one priming read, because the reset
+        throws away the carried scan that would have been the opening edge and a
+        gate needs the scan at both of its edges.
+
+        For consecutive gates within one point use _read_one_gate() instead: the
+        closing scan of each gate is the opening scan of the next, so the priming
+        read is paid once per point rather than once per gate.
         """
         if self.stream is None:
             msg = "measure() called before configure()"
             raise RuntimeError(msg)
 
         self.stream.reset_gate_boundary()
+        return self._read_one_gate()
+
+    def _read_one_gate(self):
+        """Wait for the next complete gate and correct it, resetting nothing.
+
+        The stream is continuous and read_gates() carries the closing scan
+        forward, so successive calls return successive gates with no gap and no
+        dead time between them.
+        """
+        if self.stream is None:
+            msg = "measure() called before configure()"
+            raise RuntimeError(msg)
 
         # eStreamRead blocks until a bufferful is available, so this paces itself;
         # the deadline is only here to fail loudly rather than hang if the device
@@ -411,8 +604,22 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         lengthening the gate past where LJM's host buffering has been
         characterised. The statistics are identical and the spread across gates
         becomes a free check on tau and the wiring.
+
+        The gate boundary is reset **once per point, not once per gate.** The
+        reset exists to discard whatever the stream buffered during the settling
+        after the last sweep change, and one reset at the top of the point does
+        that for every gate that follows: they all lie inside the dwell. Resetting
+        between them would re-pay the priming read K times over, so a K-gate point
+        costs K + 1 reads rather than 2K -- 21 reads instead of 40 at the default
+        twenty gates. The gates are also then contiguous, with no gap where the
+        source could drift, which is what the variance diagnostic wants.
         """
-        gates = [self._measure_one_gate() for _ in range(self.gates_to_average)]
+        if self.stream is None:
+            msg = "measure() called before configure()"
+            raise RuntimeError(msg)
+
+        self.stream.reset_gate_boundary()
+        gates = [self._read_one_gate() for _ in range(self.gates_to_average)]
 
         if self.gates_to_average == 1:
             correction, diag = gates[0], None

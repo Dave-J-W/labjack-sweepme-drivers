@@ -251,6 +251,19 @@ fit it. The loopback's extra-edge check covers the T7 side of this.
 shaping a required parameter and record it per gate. A silently wrong τ_B by a
 factor of 3 is the likeliest long-term data-quality failure here.
 
+> **Implementation note — the GUI defaults this now.** It is still a required
+> argument to `channels.resolve()` and still recorded per gate, but the GUI
+> supplies the shortest switch position (0.5 µs, the reference the τ table is
+> stated at) rather than blocking acquisition until it is set. The reason is
+> Communique 6: the τ_B band is 127 % of nominal at *every* shaping setting —
+> the scaling is multiplicative, so the fraction is invariant — which is past
+> break-even, so the correction is withheld and the raw rate reported. A wrong
+> shaping therefore scales **no reported rate**, only `tau_used_s`,
+> `loss_expected` and `m_tau_max`. It regains teeth only if the model is forced
+> back to `type2`, where it arms the ambiguity guard and the shortest setting is
+> the most permissive — so `initialize()` logs which value is in force. See
+> [the driver README](../Logger-LJ_DJW_Counter/README.md#why-the-shaping-defaults-now).
+
 **5. Type II turns over, and inference cannot catch it.** Measured rate peaks at
 `1/(eτ)` — 334 kcps at τ = 1.1 µs, 167 kcps at the 2.2 µs worst case — then
 *falls*, so one measured rate maps to two true rates.

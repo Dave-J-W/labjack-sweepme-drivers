@@ -260,6 +260,60 @@ for bad in ((0, 1000.0), (0.1, 0)):
     except ValueError:
         check("rejects %r" % (bad,), True)
 
+print("\n[7a] plan_gates: one counting time in, a gate and a gate count out")
+# The invariant that makes the parameter honest: the product is exactly what was
+# asked for, whatever the split, so nothing is quietly rounded away.
+for T in (0.005, 0.01, 0.1, 0.25, 1.0, 3.0, 10.0, 20.0, 20.5, 25.0, 100.0, 3600.0):
+    gate, n = ts.plan_gates(T, 1000.0)
+    check("%g s: gate * n == T" % T, close(gate * n, T), (gate, n, gate * n))
+    check("%g s: gate within the 1 s cap" % T, gate <= ts.MAX_GATE_S + 1e-12, gate)
+    check("%g s: at least one gate" % T, n >= 1 and isinstance(n, int), n)
+
+# the default, and the one worth pinning: 1 s at 1 kHz is 20 gates of 50 ms, so
+# the variance diagnostic is inside its useful range rather than on the boundary
+gate, n = ts.plan_gates(1.0, 1000.0)
+check("1 s at 1 kHz -> 20 x 50 ms", n == 20 and close(gate, 0.05), (gate, n))
+gate, n = ts.plan_gates(3.0, 1000.0)
+check("3 s divides exactly, no stray extra gate",
+      n == 20 and close(gate, 0.15), (gate, n))
+
+# the target gives way to the cap, not the other way round
+gate, n = ts.plan_gates(20.0, 1000.0)
+check("20 s is still 20 gates, right on the cap",
+      n == 20 and close(gate, 1.0), (gate, n))
+gate, n = ts.plan_gates(20.5, 1000.0)
+check("20.5 s takes a 21st gate rather than a 1.025 s one",
+      n == 21 and gate < ts.MAX_GATE_S, (gate, n))
+gate, n = ts.plan_gates(100.0, 1000.0)
+check("100 s is 100 x 1 s", n == 100 and close(gate, 1.0), (gate, n))
+
+# ...and the ten-scan floor gives way before either
+gate, n = ts.plan_gates(0.1, 1000.0)
+check("0.1 s cannot make 20 useful gates, so it makes 10",
+      n == 10 and close(gate, 0.01), (gate, n))
+gate, n = ts.plan_gates(0.005, 1000.0)
+check("shorter than one ten-scan gate becomes a single short gate",
+      n == 1 and close(gate, 0.005), (gate, n))
+gate, n = ts.plan_gates(1e-3, 1000.0)
+check("and it is not an error, because a short measurement is not wrong",
+      n == 1 and close(gate, 1e-3), (gate, n))
+# a faster scan rate buys back the split it was denied
+gate, n = ts.plan_gates(0.1, 100000.0)
+check("raising the scan rate lets 0.1 s split fully",
+      n == 20 and close(gate, 0.005), (gate, n))
+
+# the cap is the only hard constraint, so it wins when the two disagree
+gate, n = ts.plan_gates(10.0, 5.0)          # ten scans would need a 2 s gate
+check("a scan rate too low for ten scans still honours the 1 s cap",
+      gate <= ts.MAX_GATE_S + 1e-12 and n == 10, (gate, n))
+
+for bad in ((0.0, 1000.0), (-1.0, 1000.0), (1.0, 0.0), (1.0, -1.0)):
+    try:
+        ts.plan_gates(*bad)
+        check("plan_gates rejects %r" % (bad,), False, "no exception")
+    except ValueError:
+        check("plan_gates rejects %r" % (bad,), True)
+
 print("\n[8] dummy-sample detection")
 check("counts sentinels", ts.count_dummy_samples([1.0, -9999.0, 2.0, -9999.0]) == 2)
 check("clean buffer", ts.count_dummy_samples([1.0, 2.0]) == 0)

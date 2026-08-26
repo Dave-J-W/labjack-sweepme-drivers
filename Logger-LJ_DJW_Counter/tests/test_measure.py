@@ -82,12 +82,21 @@ class FakeLJM:
 
 
 def gui_params(mod, **overrides):
+    """The GUI defaults, with dropdowns collapsed to their first option.
+
+    Simple mode is off here, so that the tests below exercise one gate per point
+    unless they ask for more. Left on -- as the GUI ships it -- the 1 s default
+    counting time becomes twenty 50 ms gates, which is right for a measurement
+    and needlessly noisy for a test of anything else. The simple-mode derivation
+    has its own section, and plan_gates() its own tests in test_t7_stream.py.
+    """
     dev = mod.Device()
     params = dict(dev.set_GUIparameter())
     for key, value in list(params.items()):
         if isinstance(value, list):
             params[key] = value[0]
     params["Port"] = "T7:SN470012345"
+    params["Simple mode"] = False
     params.update(overrides)
     return params
 
@@ -141,7 +150,8 @@ def main():
         check("a non-T7 device is refused", "Only T7" in str(exc), str(exc)[:60])
 
     for bad, field in ((0.0, "Gate time in s"), (-1.0, "Gate time in s"),
-                       (0.0, "Scan rate in Hz")):
+                       (0.0, "Scan rate in Hz"), (2.0, "Gate time in s"),
+                       (0, "Gates to average")):
         try:
             mod.Device().get_GUIparameter(gui_params(mod, **{field: bad}))
             check("rejects %s=%r" % (field, bad), False, "no exception")
@@ -154,10 +164,83 @@ def main():
     except ValueError as exc:
         check("rejects a gate shorter than one scan", "less than one scan" in str(exc))
 
-    print("\n[3] channel B needs its shaping, and gets it")
+    print("\n[2a] simple mode: one counting time, and the rest derived")
+    dev = mod.Device()
+    dev.get_GUIparameter(gui_params(mod, **{"Simple mode": True,
+                                            "Counting time in s": 1.0}))
+    check("counting time recorded as asked for",
+          close(dev.counting_time_s, 1.0), dev.counting_time_s)
+    check("derived into gates that add back up",
+          close(dev.gate_s * dev.gates_to_average, 1.0),
+          (dev.gate_s, dev.gates_to_average))
+    check("1 s at the default 1 kHz is 20 x 50 ms",
+          dev.gates_to_average == 20 and close(dev.gate_s, 0.05),
+          (dev.gate_s, dev.gates_to_average))
+    check("and the data file records both the total and the split",
+          close(dev.parameters["counting_time_s"], 1.0)
+          and dev.parameters["gates_averaged"] == 20
+          and dev.parameters["simple_mode"] is True,
+          {k: dev.parameters.get(k) for k in
+           ("counting_time_s", "gates_averaged", "simple_mode")})
+    # the Fano columns follow from the derivation, without being asked for
+    check("averaging turns on the variance diagnostic columns",
+          dev.variables[-2:] == list(mod.FANO_COLUMNS), dev.variables[-2:])
+
+    # the whole point of the boolean: a stale or impossible value under Advanced
+    # cannot block a simple-mode measurement, because it is never read
+    dev = mod.Device()
+    dev.get_GUIparameter(gui_params(mod, **{"Simple mode": True,
+                                            "Gate time in s": -5.0,
+                                            "Gates to average": 0}))
+    check("simple mode ignores the advanced gate fields entirely",
+          dev.gate_s > 0 and dev.gates_to_average >= 1,
+          (dev.gate_s, dev.gates_to_average))
+
+    # a long counting time is built from capped gates, not one illegal gate
+    dev = mod.Device()
+    dev.get_GUIparameter(gui_params(mod, **{"Simple mode": True,
+                                            "Counting time in s": 60.0}))
+    check("60 s becomes 60 gates of 1 s, not one 60 s gate",
+          dev.gates_to_average == 60 and close(dev.gate_s, 1.0),
+          (dev.gate_s, dev.gates_to_average))
+    check("never above the gate cap", dev.gate_s <= mod.MAX_GATE_S + 1e-12, dev.gate_s)
+
+    # ...and a single short gate is a legitimate answer, not an error
+    dev = mod.Device()
+    dev.get_GUIparameter(gui_params(mod, **{"Simple mode": True,
+                                            "Counting time in s": 0.005}))
+    check("5 ms is one 5 ms gate",
+          dev.gates_to_average == 1 and close(dev.gate_s, 0.005),
+          (dev.gate_s, dev.gates_to_average))
+    check("and no Fano columns, since there is no spread to measure",
+          dev.variables == list(dtm.Correction.COLUMNS), dev.variables[-2:])
+
+    for bad in (0.0, -1.0):
+        try:
+            mod.Device().get_GUIparameter(
+                gui_params(mod, **{"Simple mode": True, "Counting time in s": bad}))
+            check("rejects Counting time=%r" % bad, False, "no exception")
+        except ValueError:
+            check("rejects Counting time=%r" % bad, True)
+    try:
+        mod.Device().get_GUIparameter(
+            gui_params(mod, **{"Simple mode": True, "Counting time in s": 0.01,
+                               "Scan rate in Hz": 10.0}))
+        check("rejects a counting time under one scan", False, "no exception")
+    except ValueError as exc:
+        check("rejects a counting time under one scan",
+              "less than one scan" in str(exc), str(exc)[:70])
+
+    print("\n[3] channel B's shaping is defaulted, not demanded")
+    dev = mod.Device()
+    dev.get_GUIparameter(gui_params(mod, Channel="B_R7154_590A"))
+    check("the default is the shortest switch position",
+          close(dev.parameters["shaping_us"], 0.5), dev.parameters["shaping_us"])
+    check("so channel B resolves with nothing set",
+          close(dev.parameters["tau_nom_s"], 1.1e-6), dev.parameters["tau_nom_s"])
     dev = mod.Device()
     dev.get_GUIparameter(gui_params(mod, Channel="B_R7154_590A",
-                                    **{"590A shaping in us": "0.5"}))
+                                    **{"Shaping time in us": "0.5"}))
     check("channel B resolves to CIO1", dev.parameters["counter_dio"] == 17,
           dev.parameters["counter_dio"])
     # as shipped the correction is withheld on channel B: the tau band is 127 % of
@@ -169,13 +252,13 @@ def main():
           dev.parameters["tau_nom_s"])
     dev = mod.Device()
     dev.get_GUIparameter(gui_params(mod, Channel="B_R7154_590A",
-                                    **{"590A shaping in us": "1.5"}))
+                                    **{"Shaping time in us": "1.5"}))
     check("moving the shaping switch moves tau", close(dev.parameters["tau_nom_s"], 3.3e-6),
           dev.parameters["tau_nom_s"])
     # channel A must not be handed a shaping value even though the GUI always has one
     dev = mod.Device()
     dev.get_GUIparameter(gui_params(mod, Channel="A_H8259",
-                                    **{"590A shaping in us": "3.0"}))
+                                    **{"Shaping time in us": "3.0"}))
     check("channel A ignores the shaping field", close(dev.parameters["tau_nom_s"], 67e-9),
           dev.parameters["tau_nom_s"])
 
@@ -321,7 +404,7 @@ def main():
     # and channel B now withholds it by default -- so override the model, which is
     # what the GUI dropdown is for
     dev3.get_GUIparameter(gui_params(mod, Channel="B_R7154_590A",
-                                     **{"590A shaping in us": "0.5",
+                                     **{"Shaping time in us": "0.5",
                                         "Dead-time model": "type2"}))
     dev3.initialize()
     dev3.handle = 1
@@ -349,23 +432,72 @@ def main():
           turn.registers.get("DIO17_EF_ENABLE"))
     check("a second unconfigure is harmless", dev3.unconfigure() is None)
 
-    print("\n[12b] the shaping parameter has no usable default")
-    # tau_B is 2.2x the shaping, so a wrong value scales every corrected rate on
-    # channel B and nothing in the data looks wrong. Blocking beats defaulting.
+    print("\n[12b] the shaping parameter defaults instead of blocking")
+    # It used to have a placeholder first option and refuse to configure until it
+    # was set, on the grounds that tau_B is 2.2x the shaping. Communique 6
+    # withheld channel B's correction outright, so the shaping now scales only
+    # tau_used_s, loss_expected and m_tau_max -- advisory columns. Refusing to
+    # take data over an advisory column is the wrong trade, especially on a
+    # channel whose front end is expected to change.
     gui = mod.Device().set_GUIparameter()
-    check("the first shaping option is a placeholder",
-          gui["590A shaping in us"][0] not in ("0.5", "1.5", "3.0"),
-          gui["590A shaping in us"][0])
-    try:
-        mod.Device().get_GUIparameter(gui_params(mod, Channel="B_R7154_590A"))
-        check("channel B refuses to configure unset", False, "no exception")
-    except ValueError as exc:
-        check("channel B refuses to configure unset", "no default" in str(exc),
-              str(exc)[:70])
-    # channel A has no shaping amplifier, so the placeholder must not block it
+    check("the shortest switch position is the default",
+          gui["Shaping time in us"][0] == "0.5", gui["Shaping time in us"][0])
+    dev_b = mod.Device()
+    dev_b.get_GUIparameter(gui_params(mod, Channel="B_R7154_590A"))
+    check("channel B configures with nothing set",
+          close(dev_b.parameters["tau_nom_s"], 1.1e-6), dev_b.parameters["tau_nom_s"])
+    check("and records which shaping it assumed",
+          close(dev_b.parameters["shaping_us"], 0.5), dev_b.parameters["shaping_us"])
+    # the safety argument for defaulting: no reported rate depends on it here
+    check("the correction is withheld anyway, so no rate depends on it",
+          dev_b.parameters["deadtime_model"] == "none",
+          dev_b.parameters["deadtime_model"])
+    # channel A has no shaping amplifier, so the field must not reach it at all
     dev_a = mod.Device()
-    dev_a.get_GUIparameter(gui_params(mod, Channel="A_H8259"))
+    dev_a.get_GUIparameter(gui_params(mod, Channel="A_H8259",
+                                      **{"Shaping time in us": "3.0"}))
     check("channel A is unaffected by it", close(dev_a.parameters["tau_nom_s"], 67e-9))
+    check("and records no shaping", dev_a.parameters["shaping_us"] is None,
+          dev_a.parameters["shaping_us"])
+
+    print("\n[12b2] and the signal path can be described when it is not a 590A")
+    # a 9302 is refused outright as wired -- fast-negative NIM, 10 ns pulses --
+    # but stating what the T7 pin actually sees clears both problems, which is
+    # what makes the front-end dropdown usable rather than decorative
+    dev_9302 = mod.Device()
+    dev_9302.get_GUIparameter(gui_params(mod, Channel="B_R7154_590A",
+                                         **{"Front end": "ORTEC_9302"}))
+    try:
+        dev_9302.initialize()
+        check("a raw 9302 is still refused", False, "no exception")
+    except ValueError as exc:
+        check("a raw 9302 is still refused", "wiring problem" in str(exc))
+        check("  and points at the override fields", "signal path" in str(exc),
+              str(exc)[-80:])
+    fixed = mod.Device()
+    fixed.get_GUIparameter(gui_params(
+        mod, Channel="B_R7154_590A",
+        **{"Front end": "ORTEC_9302",
+           "Pulse width at the T7 in ns": "100",
+           "Pulse amplitude at the T7 in V": "3.3"}))
+    check("a stretcher plus a converter composes tau = 100 + 37 ns",
+          close(fixed.parameters["tau_nom_s"], 137e-9), fixed.parameters["tau_nom_s"])
+    check("and initialize now accepts it", fixed.initialize() is None)
+    # a typo must not be read as "as configured": that would move tau silently
+    try:
+        mod.Device().get_GUIparameter(
+            gui_params(mod, **{"Pulse width at the T7 in ns": "100n"}))
+        check("an unparseable override is refused", False, "no exception")
+    except ValueError as exc:
+        check("an unparseable override is refused", "expected a number" in str(exc),
+              str(exc)[:70])
+    # ...but the placeholder, and a cleared field, both mean "leave it alone"
+    for spelling in (mod.FROM_FRONTEND, "", "  "):
+        dev_p = mod.Device()
+        dev_p.get_GUIparameter(
+            gui_params(mod, **{"Pulse width at the T7 in ns": spelling}))
+        check("%r means as configured" % spelling,
+              dev_p.presented_width_s is None, dev_p.presented_width_s)
 
     print("\n[12c] gates longer than a second are refused")
     # LJM's host-side buffering becomes the limit and is uncharacterised here;
@@ -414,7 +546,7 @@ def main():
     # it needs a running stream so both gates share settings
     dev_b = mod.Device()
     dev_b.get_GUIparameter(gui_params(mod, Channel="B_R7154_590A",
-                                      **{"590A shaping in us": "0.5"}))
+                                      **{"Shaping time in us": "0.5"}))
     try:
         dev_b.verify_deadtime_branch()
         check("refuses without a configured measurement", False, "no exception")
@@ -456,6 +588,14 @@ def main():
     row = dev_avg.call()
     cols = dict(zip(dev_avg.variables, row))
     check("fifteen values returned", len(row) == 15, len(row))
+    # The boundary reset is once per point, not once per gate. Per gate it would
+    # re-pay the priming read twenty times over -- 40 reads instead of 21 -- and
+    # leave a gap between averaged gates where the source could drift, which is
+    # the very thing the variance diagnostic is measuring.
+    reads = fake_avg.scan // fake_avg.scans_per_read
+    check("20 gates cost 21 reads, not 40", reads == 21, reads)
+    check("  i.e. wall clock is 1 + 1/K, not 2",
+          abs(reads / 20.0 - 1.05) < 1e-9, reads / 20.0)
     # the fake serves a perfectly steady counter, so every gate is identical and
     # the spread is exactly zero -- Fano 0, well below prediction, and correctly
     # not flagged, because only excess variance means anything

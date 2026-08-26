@@ -23,9 +23,12 @@ every raw quantity recorded alongside so the correction stays reversible.
 Exactly one channel counts at a time; devices are addressed by serial number via
 the port string (`T7:SN470012345`).
 
-For the GUI fields see [GUI parameters](#gui-parameters-and-what-happened-to-the-old-ones)
-below. The five command-response parameters this driver used to have are gone,
-and that section says what replaced each.
+**Three GUI fields take data** — channel, counting time, and the switch that
+says the counting time governs. Everything else is an override under an
+`Advanced` heading with a default that suits this rig as wired. See
+[GUI parameters](#gui-parameters-and-what-happened-to-the-old-ones) below; the
+five command-response parameters this driver used to have are gone, and that
+section says what replaced each.
 
 
 ## Requirements
@@ -98,7 +101,7 @@ Four modules do the work:
 | Module | Contents |
 |---|---|
 | [`channels.py`](channels.py) | Per-channel dead-time and pin parameters, the swappable front ends and τ composition, the 590A shaping scaling, and the derived ceilings and turnover rates |
-| [`t7_stream.py`](t7_stream.py) | Pure arithmetic — 32-bit reconstruction, wrapped differences, gate extraction — plus `StreamCounter`: clock preamble, counter enable with read-back, gate-boundary control, and `eStreamStart`/`eStreamRead` with the LJM module injected so it can be tested against a fake |
+| [`t7_stream.py`](t7_stream.py) | Pure arithmetic — 32-bit reconstruction, wrapped differences, gate extraction, and `plan_gates()`, which turns one counting time into a gate and a gate count — plus `StreamCounter`: clock preamble, counter enable with read-back, gate-boundary control, and `eStreamStart`/`eStreamRead` with the LJM module injected so it can be tested against a fake |
 | [`deadtime.py`](deadtime.py) | Type I and type II correction, exact uncertainty bands, the thirteen per-gate columns, and the per-gate guards |
 | [`loopback_selftest.py`](loopback_selftest.py) | PWM→counter loopback: pin/clock validation, the three test ladders, the teardown-and-rebuild PWM sequence, and the JSON calibration sidecar |
 
@@ -114,16 +117,40 @@ untouched, because that file is byte-identical to upstream.
 
 ### GUI parameters, and what happened to the old ones
 
+Three fields take data. Everything else sits under an `Advanced` heading, has a
+default that is correct for this rig as wired, and does not have to be touched.
+SweepMe! has no collapsible sections, so "advanced" is expressed by ordering and
+labelling rather than by hiding.
+
 | Field | Notes |
 |---|---|
 | `Channel` | `A_H8259` (CIO0) or `B_R7154_590A` (CIO1). Selects pin, τ and model together |
-| `Gate time in s` | Integration time per gate, capped at 1 s. Each point spans about **twice** this — see below |
-| `Gates to average` | How many gates per point. >1 builds a long integration and adds the variance diagnostic |
-| `Scan rate in Hz` | Stream rate; the device's achieved rate is read back and used |
-| `Dead-time model` | Defaults to the channel's own, except that channel B withholds it — see below. `none` records uncorrected rates |
+| `Counting time in s` | Total integration per point, and the only timing number needed. Split into a gate and a gate count automatically — see below. Wall clock is about `(1 + 1/K)` × this for a K-gate plan — ~5 % over at the default. See [what a point costs](#what-a-point-actually-costs-in-wall-clock) |
+| `Simple mode` | On, the counting time governs. Off, `Gate time in s` and `Gates to average` do, verbatim |
+
+*Advanced — gate timing.* Read only when `Simple mode` is off, except the scan
+rate, which governs in both.
+
+| Field | Notes |
+|---|---|
+| `Gate time in s` | Integration time per gate, capped at 1 s |
+| `Gates to average` | How many gates per point. >1 adds the variance diagnostic |
+| `Scan rate in Hz` | Stream rate; the device's achieved rate is read back and used. In simple mode it bounds how finely the counting time can be diced |
+
+*Advanced — signal path.* Channel B's electronics, defaulting to the 590A as
+installed.
+
+| Field | Notes |
+|---|---|
 | `Front end` | Channel B's electronics |
-| `590A shaping in us` | **Must match the hardware.** Ignored for front ends without a shaping control |
+| `Shaping time in us` | The switch position, defaulting to the shortest. Worth matching to the front panel, but with the correction withheld it moves only the advisory columns — see below. Ignored for front ends without a shaping control |
+| `Pulse width at the T7 in ns` | What the counter pin actually sees, when a stretcher or converter is interposed. Blank or `as configured` takes the front end's own |
+| `Pulse amplitude at the T7 in V` | Likewise for the level. Separate from the width, because the two fixes are |
+| `Dead-time model` | Defaults to the channel's own, except that channel B withholds it — see below. `none` records uncorrected rates |
 | `Allow provisional tau` | Required for the SR400 |
+
+*Advanced — loopback self-test.* Inputs to `run_loopback_selftest`; no effect on
+a measurement.
 
 Five parameters were removed, each because the stream path makes it unnecessary
 rather than because it was dropped:
@@ -136,17 +163,61 @@ rather than because it was dropped:
   cannot recur.
 - **`Bus time correction in s`** → gone. It existed to patch up a host-timed
   gate; the gate is now crystal-locked, so there is nothing to patch.
-- **`Count time s`** → renamed `Gate time in s`.
+- **`Count time s`** → renamed `Gate time in s`, and then demoted: `Counting
+  time in s` is the field to reach for now, and the gate is derived from it.
 - **`Override clock`** → no longer optional. The preamble disables all three
   clocks unconditionally, because Clock0's factory default is enabled and blocks
   both CIO0 and CIO1.
 
+And one was renamed:
+
+- **`590A shaping in us`** → `Shaping time in us`, and it now has a default
+  instead of blocking — see [the shaping default](#why-the-shaping-defaults-now).
+  Channel B's front end is expected to change, so naming the field after one
+  amplifier was going to age badly.
+
+### One counting time in, a gate and a gate count out
+
+`Counting time in s` is the total integration per point. `t7_stream.plan_gates()`
+turns it into the two numbers the acquisition layer actually needs, under three
+constraints in decreasing order of how hard they are:
+
+1. **A gate may not exceed 1 s.** Hard — past it LJM's host-side buffering is the
+   limit and it is not characterised here.
+2. **Aim for 20 gates**, so the variance diagnostic has something to work with.
+   Ten is where it starts to mean anything (`√(2/(K−1))` is still 47 % at K = 10),
+   so 20 sits inside the useful range rather than on its boundary. A preference.
+3. **Keep at least ten scans in a gate**, so the rounding in
+   `scans_per_gate_for()` does not become the dominant error. Also a preference,
+   and the first one given up — a counting time shorter than one such gate simply
+   becomes a single short gate, because a short measurement is not wrong.
+
+`gate_s × n_gates` is exactly the counting time asked for; the split changes only
+how it is diced. Both the total and the split are recorded in the data file
+(`counting_time_s`, `gate_s`, `gates_averaged`, `simple_mode`), so a file can be
+re-binned or compared without knowing which mode produced it.
+
+| Counting time, at 1 kHz | Gates × gate |
+|---|---|
+| 5 ms | 1 × 5 ms — under one ten-scan gate |
+| 100 ms | 10 × 10 ms — the ten-scan floor binds |
+| 1 s (the default) | 20 × 50 ms — the target binds |
+| 20 s | 20 × 1 s — target and cap coincide |
+| 60 s | 60 × 1 s — the cap binds |
+
+Unchecking `Simple mode` hands the gate and the gate count to the two `Advanced —
+gate timing` fields verbatim instead. In simple mode those two are never read, so
+a stale or impossible value left in either cannot block a measurement — which is
+the whole reason it is a boolean rather than a sentinel value in the counting
+time.
+
 ### Long integrations, and the diagnostic they buy
 
-Gates are capped at 1 s. For a longer integration set `Gates to average` rather
-than lengthening the gate: the statistics are identical, LJM's host-side
-buffering stays out of the way, and the spread across gates becomes a free check
-on τ and the wiring.
+Gates are capped at 1 s. A longer integration is built by averaging gates rather
+than by lengthening one: the statistics are identical, LJM's host-side buffering
+stays out of the way, and the spread across gates becomes a free check on τ and
+the wiring. In simple mode this happens by itself; with `Simple mode` off, set
+`Gates to average`.
 
 Dead time makes the raw counts **sub-Poissonian**, with Fano factor
 `F = (1 − mτ)²`. Averaging exposes two extra columns, `fano_measured` and
@@ -176,14 +247,42 @@ And the one that is easy to get wrong: **`sigma_stat` improves as
 fully correlated across gates; averaging cannot reduce it, and treating it as if
 it could would understate the error bar by `√K`.
 
-### Why each point takes about two gate times
+### What a point actually costs in wall clock
 
-`measure()` resets the gate boundary before acquiring. The stream runs
+`measure()` resets the gate boundary once, then reads its gates. The stream runs
 continuously, so whatever is already buffered spans the settling after the last
-sweep change; discarding it means the measured gate lies wholly inside the
-settled dwell. A gate needs the scan at both of its edges, so having thrown away
-the opening edge, the next has to be re-established — one gate discarded, one
-measured. Set `Gate time in s` accordingly.
+sweep change; discarding it means every gate that follows lies wholly inside the
+settled dwell.
+
+The reset costs **one priming read**: a gate needs the scan at both of its edges,
+and the reset throws away the carried closing scan that would have been the next
+opening edge. With `scans_per_read` equal to one gate, that priming read is one
+gate long. So:
+
+> **K gates cost K + 1 reads, not 2K.** Wall clock ≈ counting time × (1 + 1/K).
+
+| Counting time, at 1 kHz | Plan | Wall clock |
+|---|---|---|
+| 1 s (the default) | 20 × 50 ms | ~1.05 s |
+| 100 ms | 10 × 10 ms | ~110 ms |
+| 60 s | 60 × 1 s | ~61 s |
+| manual, 1 × 0.1 s gate | 1 × 100 ms | ~200 ms |
+
+The reset is deliberately **once per point, not once per gate.** Per gate it
+would re-pay the priming read K times over — 40 reads instead of 21 at the
+default — and it would leave a gap between averaged gates where the source could
+drift, which is exactly what the variance diagnostic is trying to measure.
+`_measure_one_gate()` (reset, then read) remains for gates that must start after
+something changed: the first of a point, and either side of the attenuator move
+in `verify_deadtime_branch`.
+
+The residual 1/K overhead could be cut further by making `scans_per_read` a
+fraction of a gate, since only the priming read is affected — at the cost of more
+`eStreamRead` round-trips and less device-buffer margin. Not done; at K = 20 the
+overhead is already 5 %.
+
+`initialize()` prints the plan and the wall-clock figure rather than leaving them
+to be discovered while waiting.
 
 If several gates have accumulated (a slow host), the freshest is used and
 `DEVICE_BACKLOG` is flagged rather than the older ones being silently dropped.
@@ -347,9 +446,48 @@ Three things that bite, in order:
    threshold — amplitude-dependent loss that no dead-time model can describe.
    Leave it open; the far end sees ~4 V, within the T7's 5 V tolerance.
 3. **τ_B tracks the 590A shaping switch** (`τ_B ≈ 2.2 × shaping`). `channels.py`
-   makes the shaping a required argument for channel B and refuses to default
-   it, because a silently wrong τ_B by a factor of 3 is the likeliest long-term
-   data-quality failure here.
+   still makes the shaping a required *argument* — resolving channel B without
+   one raises — but the GUI now supplies the shortest position rather than
+   refusing to configure. See below for why that changed.
+
+#### Why the shaping defaults now
+
+`590A shaping in us` used to have a placeholder first option and blocked
+acquisition until it was set, on the argument that `τ_B ≈ 2.2 × shaping` so a
+wrong value scales every corrected rate on channel B by up to 3× with nothing in
+the data looking wrong.
+
+That argument does not survive Communique 6. Channel B's τ band is **127 % of
+nominal at every shaping setting** — the scaling is multiplicative, so the
+*fraction* is invariant — which is past the 50 % break-even in
+`correction_is_beneficial()`. The correction is therefore withheld and the raw
+rate reported, so the shaping scales **no corrected rate at all**. What it still
+moves:
+
+- `tau_used_s`, `loss_expected`, `m_tau_max` — advisory columns, present so the
+  raw rate can be judged. Wrong by 3× they mislead; they do not corrupt.
+- the **ambiguity guard**, but only if `Dead-time model` is forced back to
+  `type2`. There the guard is armed from τ_max, so understating the shaping makes
+  it *more permissive* — the one case worth knowing about, which is why
+  `initialize()` says out loud which value it is working with.
+
+Blocking acquisition over an advisory column is the wrong trade, and it is a
+worse trade on a channel whose front end is [expected to
+change](#swappable-front-ends): with a 9302 fitted the field is inert entirely,
+and a parameter that must be set to a value it will then ignore is just an
+obstacle. The default is the shortest position because that is the reference the
+τ table is stated at (`REFERENCE_SHAPING_US = 0.5`), so it is the setting that
+scales nothing.
+
+`Pulse width at the T7 in ns` and `Pulse amplitude at the T7 in V` exist for the
+same reason from the other direction: `t7_input_compatible()` refuses a front end
+whose output cannot drive a T7 input, and a raw 9302 fails both tests (−0.8 V
+fast-negative NIM, ~10 ns pulses). That refusal is correct — the loss is
+amplitude- and width-dependent and no dead-time model describes it — but before
+these two fields there was no way to say from the GUI that the NIM→TTL converter
+and the pulse stretcher were already fitted, which made the front-end dropdown
+decorative. Stating 100 ns and 3.3 V composes τ = 137 ns, type I by construction,
+and `initialize()` accepts it.
 
 ### What the loopback test is actually worth
 
@@ -439,8 +577,13 @@ is importable, and skips that one check when it is not. Between them: the
 pysweepme generations; module loading; every GUI field; unit labelling in both
 modes; the `CIO`→`DIO` translation leaving columns alone; the Hz arithmetic;
 every per-channel τ, model, pin and clock asserted against Communique 4, with
-the ceilings and turnover rates recomputed; the 590A shaping scaling and its
-refusal to be defaulted; 32-bit reconstruction and rollover for both the counter
+the ceilings and turnover rates recomputed; the shaping scaling, its default and
+the two signal-path overrides that let a non-590A chain be described;
+`plan_gates()` over the whole range from 5 ms to an hour, including that the gate
+and the gate count multiply back to exactly the counting time asked for and that
+the 1 s cap is never breached; that simple mode ignores the advanced gate fields
+entirely, so a stale value in one cannot block a measurement;
+32-bit reconstruction and rollover for both the counter
 and `CORE_TIMER`; gate extraction including the carried boundary scan across
 successive reads; timing fault and dummy-sample detection; the clock preamble
 ordering and the read-back that catches a silent clock conflict; the channel

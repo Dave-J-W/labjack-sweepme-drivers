@@ -25,6 +25,8 @@ the Drivers directory -- and the base class is byte-identical to upstream and to
 the sibling ADC driver, which is worth keeping true.
 """
 
+import math
+
 # --- device constants -------------------------------------------------------
 
 CORE_CLOCK_HZ = 80e6      # T7 core clock
@@ -240,6 +242,80 @@ def scans_per_gate_for(gate_s, scan_rate_actual):
     return max(1, n)
 
 
+# --- turning a counting time into gates -------------------------------------
+
+# Gates beyond about a second are not supported: LJM's host-side buffering
+# becomes the limit and it has not been characterised here. Communique 5
+# section 3 prefers averaging many short gates anyway -- same statistics, and the
+# variance across gates can then be compared against the Fano factor
+# (1 - m*tau)^2. This is a hard cap, not a preference.
+MAX_GATE_S = 1.0
+
+# What plan_gates() aims for when the counting time leaves it a choice. Ten gates
+# is where the variance diagnostic starts to mean anything at all -- the relative
+# standard error of a variance from K samples is sqrt(2/(K-1)), still 47 % at
+# K = 10 -- so aiming at twice that puts the default comfortably inside the
+# useful range instead of exactly on its boundary.
+DEFAULT_TARGET_GATES = 20
+
+# The floor on the other side. scans_per_gate_for() rounds, so a gate of N scans
+# has its length quantised to about 1/(2N); ten scans keeps that under 5 %, which
+# is still an order of magnitude below the dead-time systematic this driver
+# exists to correct.
+MIN_SCANS_PER_GATE = 10
+
+
+def plan_gates(counting_time_s, scan_rate_hz, max_gate_s=MAX_GATE_S,
+               target_gates=DEFAULT_TARGET_GATES,
+               min_scans_per_gate=MIN_SCANS_PER_GATE):
+    """Split a total counting time into a gate length and a number of gates.
+
+    This is the whole of the driver's simple-mode policy, kept here as
+    arithmetic so that it can be checked without a device: one number in, the
+    two the acquisition layer actually needs out. ``gate_s * n_gates`` equals
+    ``counting_time_s`` exactly, so the counting time asked for is the counting
+    time delivered -- the split changes only how it is diced.
+
+    Three constraints, in decreasing order of how hard they are:
+
+      * a gate may not exceed ``max_gate_s``. Hard: past it LJM's host-side
+        buffering becomes the limit and it is not characterised here.
+      * aim for ``target_gates``, so the variance diagnostic has something to
+        work with. A preference.
+      * keep at least ``min_scans_per_gate`` scans in a gate, so that the
+        rounding in ``scans_per_gate_for()`` does not become the dominant error.
+        Also a preference, and the first one given up -- a counting time shorter
+        than one such gate simply becomes a single short gate rather than an
+        error, because there is nothing wrong with a short measurement.
+
+    Returns ``(gate_s, n_gates)``.
+    """
+    if counting_time_s <= 0:
+        msg = "counting_time_s must be positive"
+        raise ValueError(msg)
+    if scan_rate_hz <= 0:
+        msg = "scan_rate_hz must be positive"
+        raise ValueError(msg)
+    if max_gate_s <= 0 or target_gates < 1 or min_scans_per_gate < 1:
+        msg = "max_gate_s, target_gates and min_scans_per_gate must be positive"
+        raise ValueError(msg)
+
+    # The epsilons are for the boundary cases, where a quotient that is exactly
+    # an integer in decimal is a hair either side of it in binary: without them a
+    # counting time that divides evenly can be split one gate further than it
+    # needs (ceil) or one gate short of what it could use (floor). Harmless
+    # either way, but it makes the plan reported in the log look arbitrary.
+    n_min = int(math.ceil(counting_time_s / max_gate_s - 1e-9))
+    n_max = int(math.floor(
+        counting_time_s * scan_rate_hz / min_scans_per_gate + 1e-9))
+
+    # n_min wins a conflict, because it is the only one of the three that is a
+    # limit rather than a preference. A scan rate low enough for the two to
+    # disagree (under 10 Hz) gives short-of-ten-scan gates and keeps the cap.
+    n_gates = max(1, n_min, min(int(target_gates), n_max))
+    return counting_time_s / n_gates, n_gates
+
+
 # --- the part that talks to a device ----------------------------------------
 
 def counter_scan_list(counter_dio=DEFAULT_COUNTER_DIO):
@@ -411,9 +487,14 @@ class StreamCounter:
         lies wholly within the dwell.
 
         The cost is one extra read: a gate needs the scan at both of its edges,
-        so having thrown away the opening edge, the next one has to be
-        re-established. Each measurement therefore spans about two gate times,
-        of which one is measured and one is discarded settling.
+        so having thrown away the carried closing scan that would have served as
+        the next opening edge, one has to be re-established.
+
+        That cost is per *reset*, not per gate -- successive read_gates() calls
+        carry the closing scan forward, so consecutive gates are contiguous and
+        free. Call this once per sweep point, not once per gate: K gates then
+        cost K + 1 reads rather than 2K. With scans_per_read equal to one gate
+        the priming read is one gate long, so the overhead is 1/K.
         """
         dropped = len(self._carry_counter)
         self._carry_counter = []
