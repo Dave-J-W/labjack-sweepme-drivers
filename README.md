@@ -26,6 +26,12 @@ One EF mode applies to a whole instance. To read two different EF modes from the
 same device, add a second Logger instance in the sequencer with the same serial
 number but a different read list and mode.
 
+One upstream quirk to be aware of, since it reaches your saved column headers:
+with the EF mode set to `None (disabled)`, analog variable names come out with a
+trailing space — `"AIN1 "`, not `"AIN1"` — because that mode's descriptor
+contributes an empty name suffix. Left as upstream has it, so column names stay
+comparable with data already recorded.
+
 **Counter input is not part of this driver.** Use the upstream
 [`Logger-Labjack_T-Series-Counter`](https://github.com/SweepMe/instrument-drivers/tree/main/src/Logger-Labjack_T-Series-Counter)
 driver for high-speed counter reads — see [Counters](#counters) below.
@@ -57,11 +63,9 @@ clobbering each other.
 1. **LabJack LJM software** must be installed on the host before first run — the
    bundled Python wrapper is only a wrapper, the native LJM library is not
    included. [Installer downloads](https://labjack.com/pages/support?doc=/software-driver/installer-downloads/ljm-software-installers-t4-t7-digit/)
-2. **`pysweepme >= 1.6.1.1`**, or a SweepMe! release bundling it. `main.py` uses
-   `from pysweepme import load_source`, and that symbol was first exported from
-   the `pysweepme` package at v1.6.1.1 — it is absent from v1.5.8.4 and earlier.
-   See [Python version floor](#python-version-floor) below, because `run.ini`
-   records testing against an older SweepMe! than that.
+2. **SweepMe! 1.5.6 or newer** (equivalently `pysweepme` 1.5.6.x or newer).
+   There is no upper bound and no minimum beyond that — see
+   [SweepMe! and Python compatibility](#sweepme-and-python-compatibility).
 3. `numpy`.
 
 ## Use outside SweepMe!
@@ -131,18 +135,48 @@ driver's GUI parsing. Even repaired it would have been a no-op, because
 `self.counter_pins` is `[]` and `set_pins_to_hs_counter()` returns immediately on
 an empty list.
 
-### Python version floor
+### SweepMe! and Python compatibility
 
-`run.ini` records `version = 1.5.6.30`, and the `__pycache__` artefacts were
-built by CPython 3.9 — that is, this folder was last actually run under a
-SweepMe! older than the `pysweepme >= 1.6.1.1` that `main.py` now requires.
+The driver has to load the base class from a path, and the way to do that has
+moved twice. The 2023-11-01 revision this came from used `imp.load_source`;
+`imp` was removed from the standard library in **Python 3.12**. Upstream now
+uses `pysweepme`'s own `load_source`; that symbol was only exported from the
+`pysweepme` package at **v1.6.1.1**, and is absent from v1.5.8.4 and every
+earlier release, including the whole 1.5.6 line that `run.ini` records.
 
-The 2023-11-01 revision this driver came from used `imp.load_source`, which
-works on Python 3.9 but was removed from the standard library in Python 3.12.
-Upstream replaced it with `pysweepme`'s own `load_source`, and this driver now
-follows suit. If the SweepMe! install here is still on the 1.5.x line, that
-import will fail; the fix is to upgrade SweepMe!, or failing that to revert the
-two import lines to `imp`.
+Either choice alone therefore excludes one end of the range. `main.py` depends
+on neither:
+
+```python
+try:
+    from pysweepme import load_source          # pysweepme >= 1.6.1.1
+except ImportError:
+    ...                                        # local importlib equivalent
+```
+
+The fallback is the same handful of `importlib.machinery` calls `pysweepme`
+itself uses, including the `sys.modules` registration the driver-name-qualified
+base class load depends on. `importlib` has been stdlib since 3.4, so this works
+on old and new SweepMe! alike and does not care whether `imp` exists.
+
+Verified rather than assumed, on this hardware-free host — the vendored LJM
+wrapper imports without `LabJackM.dll`, so everything up to GUI-parameter
+parsing can be exercised:
+
+| Environment | Result |
+|---|---|
+| Python 3.9.23 + real `pysweepme` 1.5.6.17 (the 1.5.6 line) | driver loads, 24/24 checks pass |
+| Python 3.9.23 + real `pysweepme` 1.5.8.4 (newest on PyPI) | driver loads, 24/24 checks pass |
+| Python 3.9.23 and 3.12.4, fallback exercised directly | 8/8 checks pass |
+
+Under 1.5.6.17, `DeviceManager.get_main_py_path()` resolves this folder to
+`main.py`, and the driver is confirmed to take the fallback branch rather than
+`pysweepme._utils`. The 1.6.1.1+ branch is covered against a stub, since no
+1.6.x release is published on PyPI.
+
+What is *not* covered anywhere: anything that talks to a LabJack. `connect()`,
+`configure()`, `measure()` and the EF register writes need the native LJM
+library and real hardware.
 
 ## Reference
 

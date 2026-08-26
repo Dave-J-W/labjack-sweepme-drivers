@@ -30,11 +30,37 @@
 # Device: Labjack T-series
 
 import os
+import sys
 
 # adding the libs folder to path is needed so that the BaseClass can find the labjack ljm package
-from pysweepme import load_source
 from pysweepme.FolderManager import addFolderToPATH
 addFolderToPATH()
+
+try:
+    # pysweepme >= 1.6.1.1 exports this; SweepMe! 1.6.x and newer bundle it
+    from pysweepme import load_source
+except ImportError:
+    # SweepMe! 1.5.6 ships a pysweepme with no load_source anywhere, and the
+    # imp.load_source this driver originally used was removed from the stdlib in
+    # Python 3.12. Depend on neither: importlib does the same job and has been
+    # stdlib on every Python SweepMe! has shipped. Keep the sys.modules
+    # registration, because the BaseClass is deliberately loaded under a
+    # driver-name-qualified name.
+    import importlib.machinery
+    import importlib.util
+    import types
+
+    def load_source(modname: str, filename: str) -> types.ModuleType:
+        """Load a .py file as a module registered in sys.modules under modname."""
+        loader = importlib.machinery.SourceFileLoader(modname, filename)
+        spec = importlib.util.spec_from_file_location(modname, filename, loader=loader)
+        if spec is None:
+            msg = f"Failed to import from {filename}"
+            raise ImportError(msg)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module.__name__] = module
+        loader.exec_module(module)
+        return module
 
 main_path = os.path.dirname(os.path.abspath(__file__))
 driver_name = os.path.basename(main_path)
