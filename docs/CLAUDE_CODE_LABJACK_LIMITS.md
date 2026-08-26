@@ -54,15 +54,18 @@ The part that matters more is the *uncertainty*. Post-correction error is exactl
 | Raw counts, no correction, 1 % | **151 kcps** | composite dead time |
 | Corrected with shipped τ, 0.1 % | **80 kcps** | T7 re-arm unknown to ±12.5 ns |
 | Corrected with shipped τ, 1 % | **800 kcps** | T7 re-arm unknown to ±12.5 ns |
-| Corrected, 1 %, **after the loopback pins the re-arm to ±3 ns** | **3.3 Mcps** | → H8259 linearity takes over |
+| Corrected, 1 %, **after the loopback** (δτ ±4 to ±16 ns, outcome-dependent) | **0.6–2.7 Mcps** | see Communique 8 §5 |
 | H8259 own spec, 10 % count loss | 2.5 Mcps | **the module**, not the T7 |
 | Counter saturation, m → 1/τ | 14.9 Mcps | T7 hard asymptote, never approached |
 | Recommended operating cap | **1 Mcps** | corrected error 1.25 %, keeps the composite model valid |
 
-**The single most useful thing about this table:** the loopback test moves the binding constraint
-off the LabJack and onto the detector. Measure the re-arm time to a few nanoseconds and the T7
-stops being the limit at any rate you can reach — the H8259's own 2.5 Mcps linearity spec becomes
-the ceiling. That is a ~4× gain in usable rate for one afternoon with a jumper wire.
+**The single most useful thing about this table:** the loopback test can move the binding
+constraint off the LabJack and onto the detector. How far depends on the result — the measurement
+is quantised at one 12.5 ns tick and the loopback's 550 Ω source makes it an upper bound, so δτ
+lands between about ±4 and ±16 ns and the 1 % ceiling between 0.6 and 2.7 Mcps. A favourable
+outcome makes the H8259's own 2.5 Mcps linearity spec the ceiling; an unfavourable one
+(min_period ≥ 87.5 ns) is itself the signal to add the 100 ns one-shot. Either way it is 18 s of
+runtime and a jumper wire. **Communique 8 has the implementation.**
 
 ## 4. Statistics for context, single 0.1 s gate
 

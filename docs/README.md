@@ -15,7 +15,8 @@ this file is wrong and should be fixed — the communiques are the authority.
 | [`CLAUDE_CODE_CHANNELS.md`](CLAUDE_CODE_CHANNELS.md) | Communique 4 — per-channel dead time, as wired | **Governs τ, model, pins, limits** |
 | [`CLAUDE_CODE_MONOTONICITY.md`](CLAUDE_CODE_MONOTONICITY.md) | Communique 5 — the turnover guard, and 9302 specs | **Governs the saturation guard**; supplies real 9302 numbers |
 | [`CLAUDE_CODE_590A.md`](CLAUDE_CODE_590A.md) | Communique 6 — how bad the 590A actually is | **Governs channel B's ceiling and its error budget** |
-| [`CLAUDE_CODE_LABJACK_LIMITS.md`](CLAUDE_CODE_LABJACK_LIMITS.md) | Communique 7 — what the T7 itself costs on channel A | Confirms the shipped channel A numbers; revises what the loopback is worth |
+| [`CLAUDE_CODE_LABJACK_LIMITS.md`](CLAUDE_CODE_LABJACK_LIMITS.md) | Communique 7 — what the T7 itself costs on channel A | Confirms the shipped channel A numbers. Its loopback figure is superseded by 8 |
+| [`CLAUDE_CODE_REARM_TEST.md`](CLAUDE_CODE_REARM_TEST.md) | Communique 8 — how to actually measure τ_A | **Governs the re-arm measurement.** Not implemented — see status |
 | [`analysis/`](analysis/) | Scripts the numbers came from | Reproduces the brief's tables |
 
 ## The parameter set that governs
@@ -346,21 +347,29 @@ H8259 output is fixed-amplitude and fixed-width, so there is no pulse-to-pulse
 variation to produce a partial, plausible-looking deficit — either the
 synchroniser clears or it does not, and the symptom is counts near zero.
 
-**Pinning the T7's re-arm time, which is worth ~4×.** I previously wrote that
-channel A is already at δτ = ±12.5 ns from datasheet reasoning so there was
-little τ left to win. That was wrong. Communique 7 §3 shows *all* of that ±12.5 ns
-is the T7's unknown re-arm — the module's own 35 ns is entirely subsumed, so its
-datasheet uncertainty does not propagate at all. Pin the re-arm to ±3 ns and the
-1 % ceiling moves from 800 kcps to **3.3 Mcps**, at which point the H8259's own
-2.5 Mcps linearity spec takes over and the LabJack stops being the limit at any
-reachable rate.
+**Pinning the T7's re-arm time, worth somewhere between 0.8× and 3.4×.** All of
+channel A's ±12.5 ns is the T7's unknown re-arm — Communique 7 §3, and the
+module's own 35 ns is entirely subsumed, so its datasheet uncertainty does not
+propagate at all. Measuring it is therefore the only way to improve channel A.
 
-One caveat on that, because the two documents pull against each other:
-Communique 3's `recommend_tau()` keeps `tau_min` at the 25 ns synchroniser floor
-while `tau_max` takes the measurement, so **that formula can never yield δτ below
-12.5 ns.** Reaching ±3 ns needs Test 8 — the capacitor-loading fit that separates
-the synchroniser from the RC and gives a real number rather than an upper bound —
-not Test 5 or 6 alone. If the 4× matters, Test 8 is the one to run.
+How much it is worth has been revised twice and the third figure is the one to
+use. I first wrote that there was little to win; Communique 7 said ±3 ns and
+3.3 Mcps; **Communique 8 §5 corrects that to δτ ≈ ±4 to ±16 ns and a 1 % ceiling
+of 0.6–2.7 Mcps**, because the measurement is quantised at one 12.5 ns tick
+(±6.25 ns from quantisation alone) and the loopback's 550 Ω source makes it an
+upper bound rather than a value:
+
+| If `min_period` comes back as | τ_nom | δτ | 1 % ceiling |
+|---|---|---|---|
+| 62.5 ns | 58.8 ns | ±3.7 ns | 2.7 Mcps |
+| 75.0 ns | 65.0 ns | ±10.0 ns | 1.0 Mcps |
+| 87.5 ns | 71.2 ns | ±16.2 ns | 0.62 Mcps |
+
+So it is a real gain in the good case and **worse than the a-priori estimate in
+the bad one** — and a bad outcome is itself the signal to fit the 100 ns one-shot.
+Not guaranteed, which is worth knowing before spending an afternoon on it. One
+fast logic buffer (74LVC1G17) between FIO0 and the coax turns the bound into a
+measurement and collapses δτ to the ±6.25 ns quantisation floor.
 
 Beyond that the acquisition-chain validation stands on its own: plumbing, gate
 scaling and rollover check the counter enable, the 32-bit reconstruction,
@@ -401,10 +410,57 @@ path — its microsecond dead time makes the T7's nanosecond limits irrelevant.
 | Loopback self-test as a driver action | `main.py`, `loopback_selftest.py` | done |
 | Absolute `counter_abs` / `core_timer_abs` anchors | `t7_stream.py` | done |
 | Gate averaging + Fano variance diagnostic | `deadtime.py`, `main.py` | done |
+| Communique 8's 2-D re-arm matrix | `loopback_selftest.py` | **not built** — see below |
 | `measure()` on the stream path | [`main.py`](../Logger-LJ_DJW_Counter/main.py) | done |
 
 All of it is wired: `measure()` runs on the stream path, and the old
 command-response gate is gone. Nothing has yet run against a real T7.
+
+### Communique 8 is filed but not implemented
+
+It replaces Communique 3's Test 6 with a 2-D matrix — sweep `CONFIG_A` (high
+time) *and* `ROLL` (period), 59 valid points, ~18 s — and the extra dimension is
+the point: it separates the T7's **output** limitation from its **counter input**
+limitation. At `CONFIG_A = 2` the FIO output has only 25 ns through 550 Ω to
+reach full swing, so a failure there may be the driver rather than the counter.
+`min_period` flat across columns means the counter is the limit and the result is
+clean; `min_period` shortening as `CONFIG_A` grows means the narrow-pulse
+failures were the output stage.
+
+It also reframes the quantity: **don't measure "re-arm", measure τ_A directly** —
+fix the high time at the module's 30 ns and shrink the period until counts stop
+tracking. Re-arm is then `τ_A − 30 ns` if anyone wants it for a report, and
+nothing in the driver uses it.
+
+Four implementation points, the first two of which the existing
+`low_time_ladder()` would get wrong:
+
+- **Expected counts depend on `ROLL` only, never on `CONFIG_A`** — one rising
+  edge per period whatever the duty. Sweeping `ROLL` changes the frequency, so
+  `expected` must be recomputed per point. Test 5 has a constant 1000 per gate,
+  and carrying that constant into a `ROLL` sweep is the easy mistake.
+- **Writing `CONFIG_A` before `ROLL_VALUE` has loaded** throws error 2565, and
+  since the sweep drives `ROLL` down *toward* `CONFIG_A` this is most of the
+  sweep rather than a corner case. The existing teardown-and-rebuild `set_pwm()`
+  already handles it.
+- Pass criterion is `|measured − expected| ≤ 1 count`, **absolute, not a
+  percentage**: at 2.67 M expected counts one count is 0.4 ppm, so an absolute
+  criterion is far more sensitive at the high-rate end.
+- `passed` must be monotonic in `ROLL` within a column. If it is not, the test is
+  wrong rather than the hardware — worth an explicit assertion.
+
+I verified its arithmetic before filing: 59 valid points, 18 s at 305 ms each,
+±6.25 ns from one 12.5 ns tick, and all three outcome rows of the δτ table.
+`analysis/rearm_matrix.py` reproduces the matrix.
+
+**Deliberately not implemented, and this is the reason.** Seven communiques have
+now revised each other's parameters — the counter pin, τ three times, the pile-up
+coefficient by 5×, whether to correct channel B at all, and this loopback figure
+twice. Meanwhile the acquisition path, which is fixed by the T7's registers
+rather than by PMT physics, has not moved since it was written. There are 728
+checks and zero hardware measurements: parameter refinement cannot converge from
+the desk. Communique 8 is the item to build *when* the measurement is going to be
+run, and its spec is complete enough to build from directly.
 
 The correction layer carries **no scipy dependency**, as anticipated. Type II
 needs Lambert W₀, but substituting `u = nτ`, `y = mτ` turns the inversion into
