@@ -30,6 +30,7 @@
 
 import os
 import sys
+import time
 
 # adding the libs folder to path is needed so that the BaseClass can find the labjack ljm package
 from pysweepme.FolderManager import addFolderToPATH
@@ -70,6 +71,19 @@ Labjack_T_Series_BaseClass = load_source(driver_name + ".BaseClass",
                                          main_path + os.sep + "Labjack_T_Series_BaseClass.py")
 html_docu = load_source(driver_name + ".html_docu", main_path + os.sep + "html_docu.py")
 
+# Acquisition, per-channel parameters and the dead-time correction. Loaded the
+# same driver-qualified way as the base class so that two Labjack drivers
+# installed side by side cannot collide in sys.modules.
+t7_stream = load_source(driver_name + ".t7_stream", main_path + os.sep + "t7_stream.py")
+channels = load_source(driver_name + ".channels", main_path + os.sep + "channels.py")
+deadtime = load_source(driver_name + ".deadtime", main_path + os.sep + "deadtime.py")
+
+# Options that mean "whatever the channel table says", so the GUI does not have
+# to duplicate the per-channel defaults.
+FROM_CHANNEL = "as configured"
+
+SHAPING_OPTIONS = ["0.5", "1.5", "3.0"]
+
 
 class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
     """ the Class that will be used by the logger module to control the instrument.
@@ -81,27 +95,34 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         super().__init__()
 
         self.shortname = "LJ Counter"  # short name will be shown in the sequencer
-        self.variables = []
-        self.units = []
-        self.plottype = []
-        self.savetype = []
+        self.variables = list(deadtime.Correction.COLUMNS)
+        self.units = [deadtime.Correction.UNITS[c] for c in self.variables]
+        # flags is a bitfield, so it is saved but not plotted
+        self.plottype = [c != "flags" for c in self.variables]
+        self.savetype = [True] * len(self.variables)
 
         self.parameters = {}
         self.output_highs = []
         self.output_lows = []
 
+        self.stream = None
+        self.channel_spec = None
+        self.results = []
+
     def set_GUIparameter(self):
 
         GUIparameter = {
-            "Counter read pins": "CIO0",
-            "Count time s": 1.0,
-            "Correct counting to Hz": True,
-            "": None,
-            "Bus time correction in s": 30e-6,
-            "Override clock": True,
+            "Acquisition": None,
+            "Channel": list(channels.channel_names()),
+            "Gate time in s": 0.1,
+            "Scan rate in Hz": 1000.0,
+            " ": None,
+            "Dead time": None,
+            "Dead-time model": [FROM_CHANNEL, "none", "type1", "type2"],
+            "Front end": [FROM_CHANNEL] + list(channels.frontend_names()),
+            "590A shaping in us": SHAPING_OPTIONS,
+            "Allow provisional tau": False,
         }
-
-        # "Prevent overwrite of Output by read/analogue"
         return GUIparameter
 
     def get_GUIparameter(self, parameter):
@@ -114,46 +135,177 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
             serial_number = None
         self.parameters["serial number"] = serial_number
 
-        counter_pins: str = parameter["Counter read pins"]
-        self.counter_pins = counter_pins.replace(" ", "").split(",")
-        if self.counter_pins == [""]:
-            self.counter_pins = []
-        if not self.counter_pins:
-            raise ValueError("Please specify counter pins or disable logger")
+        model = port_string.split(":SN")[0]
+        if model and "T7" not in model:
+            msg = ("This driver streams the T7 high-speed counter with CORE_TIMER; "
+                   f"the selected device reports as {model!r}. Only T7 is supported.")
+            raise ValueError(msg)
 
-        # a copy, not an alias: configure() rebinds self.counter_pins to the
-        # DIO-translated names, and the columns should keep the names as chosen
-        # in the GUI
-        self.variables = list(self.counter_pins)
+        self.channel_name = parameter["Channel"]
+        self.gate_s = float(parameter["Gate time in s"])
+        self.scan_rate_hz = float(parameter["Scan rate in Hz"])
+        if self.gate_s <= 0:
+            msg = "Gate time must be positive"
+            raise ValueError(msg)
+        if self.scan_rate_hz <= 0:
+            msg = "Scan rate must be positive"
+            raise ValueError(msg)
+        if self.gate_s * self.scan_rate_hz < 1:
+            msg = (f"A {self.gate_s} s gate at {self.scan_rate_hz} Hz is less than one "
+                   "scan. Raise the scan rate or lengthen the gate.")
+            raise ValueError(msg)
 
-        self.count_time = float(parameter["Count time s"])
-        self.bus_correction = float(parameter["Bus time correction in s"])
-        self.override_clock = bool(parameter['Override clock'])
-        self.correct_to_hz = bool(parameter["Correct counting to Hz"])
+        frontend = parameter["Front end"]
+        self.frontend = None if frontend == FROM_CHANNEL else frontend
+        self.allow_provisional = bool(parameter["Allow provisional tau"])
 
-        # measure() divides by the gate time when this is set, so the values are
-        # a rate and not a total. This has to be read after correct_to_hz is
-        # parsed, and it has to be labelled: unlabelled rates are
-        # indistinguishable from raw counts once they are in a data file.
-        self.units = ["Hz" if self.correct_to_hz else ""] * len(self.variables)
+        model_choice = parameter["Dead-time model"]
+        self.model_override = None if model_choice == FROM_CHANNEL else model_choice
+
+        # Shaping only applies to a front end that has a shaping control, and
+        # channels.resolve() rejects it otherwise, so only pass it on when the
+        # selected front end actually wants it.
+        shaping_us = float(parameter["590A shaping in us"])
+        self.shaping_us = shaping_us
+
+        self.channel_spec = self._resolve_channel()
+
+        # Variable names are fixed, but record what they were measured with so a
+        # data file is self-describing.
+        self.parameters.update({
+            "channel": self.channel_name,
+            "counter_dio": self.channel_spec["counter_dio"],
+            "frontend": self.channel_spec.get("frontend"),
+            "deadtime_model": self.channel_spec["deadtime_model"],
+            "tau_nom_s": self.channel_spec["tau_nom_s"],
+            "gate_s": self.gate_s,
+            "scan_rate_hz": self.scan_rate_hz,
+        })
+
+    def _resolve_channel(self):
+        """Build the channel spec, letting channels.py do the validation."""
+        name = self.channel_name
+        fe_name = self.frontend or channels.DEFAULT_FRONTEND.get(name)
+        wants_shaping = bool(
+            fe_name and channels.get_frontend(fe_name)["shaping_scalable"]
+        )
+        spec = channels.resolve(
+            name,
+            shaping_us=self.shaping_us if wants_shaping else None,
+            frontend=self.frontend,
+            allow_provisional=self.allow_provisional,
+        )
+        if self.model_override:
+            spec["deadtime_model"] = self.model_override
+        return spec
+
+    # -- semantic functions --
+
+    def initialize(self):
+        """Refuse configurations that cannot produce trustworthy data."""
+        spec = self.channel_spec
+
+        if spec.get("t7_input_ok") is False:
+            problems = "; ".join(spec.get("t7_input_problems", []))
+            msg = (f"Front end {spec.get('frontend')} cannot drive a T7 counter input "
+                   f"as configured: {problems}. This is a wiring problem, not a "
+                   "correctable one -- the loss it causes is amplitude- or "
+                   "width-dependent and no dead-time model describes it.")
+            raise ValueError(msg)
+
+        if "PROVISIONAL_TAU" in spec.get("config_flags", ()):
+            # allowed, since the user opted in, but say so in the log rather than
+            # letting it pass silently
+            Labjack_T_Series_BaseClass.debug(
+                f"{self.shortname}: front end {spec.get('frontend')} has provisional "
+                "dead-time parameters. Every gate will carry PROVISIONAL_TAU. "
+                "Confirm against the datasheet before trusting a corrected rate."
+            )
 
     def configure(self):
-        # CIOxxx not accepted by counter & EF pin set commands. Translate
-        translation = Labjack_T_Series_BaseClass.ljm_constants.EF_DIO_NAMES[self.dev_type]  # CIO-->DIO
-        self.counter_pins = [
-            pin if pin not in translation else translation[pin] for pin in self.counter_pins
-        ]
-        self.set_pins_to_hs_counter(self.counter_pins, override_clock=self.override_clock)
+        """Enable the counter and start streaming.
 
+        The clock preamble runs first and the enable is read back, because a
+        clock resource conflict fails at enable time and is otherwise silent --
+        Clock0 is enabled by factory default and blocks both CIO0 and CIO1.
+        """
+        spec = self.channel_spec
+        scans_per_gate = max(1, int(round(self.gate_s * self.scan_rate_hz)))
+
+        self.stream = t7_stream.StreamCounter(
+            ljm=Labjack_T_Series_BaseClass.ljm,
+            handle=self.handle,
+            counter_dio=spec["counter_dio"],
+            scan_rate_hz=self.scan_rate_hz,
+            gate_s=self.gate_s,
+            scans_per_read=scans_per_gate,
+        )
+        self.stream.configure_counter()      # preamble + enable + verify
+        self.stream.configure_stream()
+        actual = self.stream.start()
+
+        # the device quantises the scan interval, so adopt what it reports
+        self.parameters["scan_rate_actual_hz"] = actual
+        self.parameters["scans_per_gate"] = self.stream.scans_per_gate
+
+    def unconfigure(self):
+        if self.stream is not None:
+            try:
+                self.stream.stop()
+            finally:
+                # leave no counter enabled behind us: a stale DIO_EF would block
+                # the other channel, and block the loopback self-test's clock
+                try:
+                    self.stream.disable_counter(self.channel_spec["counter_dio"])
+                except Exception:  # noqa: BLE001 - teardown must not mask the real error
+                    pass
+                self.stream = None
 
     def measure(self):
+        """Acquire one gate and correct it.
 
-        tmp = self.read_counter_pins(count_time=self.count_time,
-                                              bus_correction=self.bus_correction)
-        if self.correct_to_hz:
-            tmp = tmp/self.count_time
+        The gate boundary is reset first so the gate lies wholly inside this
+        sweep point: the stream runs continuously, so anything already buffered
+        spans the settling after the last change. That costs one extra read --
+        a gate needs the scan at both edges -- so a measurement spans about two
+        gate times, one measured and one discarded.
+        """
+        if self.stream is None:
+            msg = "measure() called before configure()"
+            raise RuntimeError(msg)
 
-        self.results = tmp
+        self.stream.reset_gate_boundary()
+
+        # eStreamRead blocks until a bufferful is available, so this paces itself;
+        # the deadline is only here to fail loudly rather than hang if the device
+        # stops delivering.
+        deadline = time.time() + max(5.0, 10.0 * self.gate_s)
+        gates, stats = [], {}
+        while not gates:
+            if time.time() > deadline:
+                msg = (f"No complete gate after {max(5.0, 10.0 * self.gate_s):.1f} s at a "
+                       f"{self.gate_s} s gate. The stream is not delivering scans.")
+                raise RuntimeError(msg)
+            new, stats = self.stream.read_gates()
+            gates.extend(new)
+
+        # If several accumulated, the freshest is the one inside this dwell; the
+        # others are older and are counted rather than silently dropped.
+        gate = gates[-1]
+        extra_flags = list(gate.flags)
+        if len(gates) > 1:
+            extra_flags.append("DEVICE_BACKLOG")
+
+        correction = deadtime.correct(
+            gate.counts_raw, gate.dt_s, self.channel_spec, extra_flags=extra_flags,
+        )
+        self.last_correction = correction
+        self.last_stats = stats
+
+        row = correction.as_row()
+        # the flags column travels as the bitfield the brief specifies, not text
+        row[-1] = float(deadtime.flags_to_bits(correction.flags))
+        self.results = row
 
     def call(self):
         """

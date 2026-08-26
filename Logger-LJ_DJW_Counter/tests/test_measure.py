@@ -1,0 +1,347 @@
+"""Drive the driver's semantic functions end to end against a fake device.
+
+This is the wiring test: it loads main.py exactly as SweepMe! would, then
+substitutes a fake LJM into the base class so configure(), measure() and call()
+can run without a LabJack. What it checks is that the pieces are connected -- the
+clock preamble reaches the device, the gate arithmetic reaches the correction,
+and the correction reaches the nine data columns.
+
+Needs pysweepme and numpy. Skips cleanly without them.
+
+    python tests/test_measure.py
+"""
+import math
+import os
+import sys
+
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+DRIVER_PATH = os.path.dirname(TESTS_DIR)
+DRIVER_DIR = os.path.dirname(DRIVER_PATH)
+DRIVER_NAME = os.path.basename(DRIVER_PATH)
+
+failures = []
+
+
+def check(label, cond, detail=""):
+    print(("  PASS  " if cond else "  FAIL  ") + label + ((" -- " + str(detail)) if detail else ""))
+    if not cond:
+        failures.append(label)
+
+
+def close(a, b, rel=1e-9):
+    return abs(a - b) <= rel * max(1.0, abs(a), abs(b))
+
+
+class FakeLJM:
+    """Serves a counter advancing at a fixed rate on a 1 kHz scan clock."""
+
+    def __init__(self, counts_per_scan=100, ticks_per_scan=40000, actual_rate=1000.0):
+        self.counts_per_scan = counts_per_scan
+        self.ticks_per_scan = ticks_per_scan
+        self.actual_rate = actual_rate
+        self.writes = []
+        self.reads = []
+        self.registers = {}
+        self.scan = 0
+        self.scans_per_read = None
+        self.stopped = 0
+        self.n_channels = 4
+
+    def eWriteName(self, handle, name, value):
+        self.writes.append((name, value))
+        self.registers[name] = value
+
+    def eReadName(self, handle, name):
+        self.reads.append(name)
+        if name == "STREAM_SCANRATE_HZ_ACTUAL":
+            return self.actual_rate
+        return self.registers.get(name, 0.0)
+
+    def namesToAddresses(self, n, names):
+        return ([1000 + i for i in range(len(names))], [3] * len(names))
+
+    def eStreamStart(self, handle, scans_per_read, n_addr, scan_list, rate):
+        self.scans_per_read = scans_per_read
+        self.n_channels = n_addr
+        return self.actual_rate
+
+    def eStreamRead(self, handle):
+        data = []
+        for _ in range(self.scans_per_read):
+            c = (self.scan * self.counts_per_scan) % (2 ** 32)
+            t = (self.scan * self.ticks_per_scan) % (2 ** 32)
+            data += [c % 65536, c // 65536, t % 65536, t // 65536]
+            self.scan += 1
+        return (data, 0, 0)
+
+    def eStreamStop(self, handle):
+        self.stopped += 1
+
+    def written_names(self):
+        return [w[0] for w in self.writes]
+
+
+def gui_params(mod, **overrides):
+    dev = mod.Device()
+    params = dict(dev.set_GUIparameter())
+    for key, value in list(params.items()):
+        if isinstance(value, list):
+            params[key] = value[0]
+    params["Port"] = "T7:SN470012345"
+    params.update(overrides)
+    return params
+
+
+def main():
+    try:
+        from pysweepme import DeviceManager
+    except ImportError as exc:
+        print("SKIP: pysweepme is not installed in this interpreter (%s)" % exc)
+        return 0
+
+    mod = DeviceManager.get_driver_module(DRIVER_DIR, DRIVER_NAME)
+    base = sys.modules[DRIVER_NAME + ".BaseClass"]
+    dtm = sys.modules[DRIVER_NAME + ".deadtime"]
+
+    print("python     :", sys.version.split()[0])
+    print("driver     :", DRIVER_NAME)
+
+    print("\n[1] the nine columns are declared as variables")
+    dev = mod.Device()
+    check("nine variables", len(dev.variables) == 9, len(dev.variables))
+    check("named as the brief specifies",
+          dev.variables == list(dtm.Correction.COLUMNS), dev.variables)
+    check("units line up", len(dev.units) == 9 and dev.units[1] == "s", dev.units)
+    check("rate columns carry 1/s",
+          dev.units[dev.variables.index("rate_corrected")] == "1/s", dev.units)
+    check("flags is saved but not plotted",
+          dev.savetype[-1] is True and dev.plottype[-1] is False,
+          (dev.savetype[-1], dev.plottype[-1]))
+    check("everything else is plotted", all(dev.plottype[:-1]), dev.plottype)
+
+    print("\n[2] GUI parsing and the guards on it")
+    dev = mod.Device()
+    dev.get_GUIparameter(gui_params(mod))
+    check("serial parsed", dev.parameters["serial number"] == 470012345,
+          dev.parameters["serial number"])
+    check("channel A selected by default", dev.channel_name == "A_H8259", dev.channel_name)
+    check("and resolves to CIO0", dev.parameters["counter_dio"] == 16,
+          dev.parameters["counter_dio"])
+    check("type I model recorded", dev.parameters["deadtime_model"] == "type1",
+          dev.parameters["deadtime_model"])
+    check("tau recorded for the data file", close(dev.parameters["tau_nom_s"], 67e-9),
+          dev.parameters["tau_nom_s"])
+
+    # a T4 has no CORE_TIMER stream capability in this design, and no CIO0/CIO1
+    # counter wiring here either
+    try:
+        mod.Device().get_GUIparameter(gui_params(mod, Port="T4:SN440017833"))
+        check("a non-T7 device is refused", False, "no exception")
+    except ValueError as exc:
+        check("a non-T7 device is refused", "Only T7" in str(exc), str(exc)[:60])
+
+    for bad, field in ((0.0, "Gate time in s"), (-1.0, "Gate time in s"),
+                       (0.0, "Scan rate in Hz")):
+        try:
+            mod.Device().get_GUIparameter(gui_params(mod, **{field: bad}))
+            check("rejects %s=%r" % (field, bad), False, "no exception")
+        except ValueError:
+            check("rejects %s=%r" % (field, bad), True)
+    try:
+        mod.Device().get_GUIparameter(
+            gui_params(mod, **{"Gate time in s": 0.0001, "Scan rate in Hz": 10.0}))
+        check("rejects a gate shorter than one scan", False, "no exception")
+    except ValueError as exc:
+        check("rejects a gate shorter than one scan", "less than one scan" in str(exc))
+
+    print("\n[3] channel B needs its shaping, and gets it")
+    dev = mod.Device()
+    dev.get_GUIparameter(gui_params(mod, Channel="B_R7154_590A",
+                                    **{"590A shaping in us": "0.5"}))
+    check("channel B resolves to CIO1", dev.parameters["counter_dio"] == 17,
+          dev.parameters["counter_dio"])
+    check("type II model", dev.parameters["deadtime_model"] == "type2",
+          dev.parameters["deadtime_model"])
+    check("tau 1.1 us", close(dev.parameters["tau_nom_s"], 1.1e-6),
+          dev.parameters["tau_nom_s"])
+    dev = mod.Device()
+    dev.get_GUIparameter(gui_params(mod, Channel="B_R7154_590A",
+                                    **{"590A shaping in us": "1.5"}))
+    check("moving the shaping switch moves tau", close(dev.parameters["tau_nom_s"], 3.3e-6),
+          dev.parameters["tau_nom_s"])
+    # channel A must not be handed a shaping value even though the GUI always has one
+    dev = mod.Device()
+    dev.get_GUIparameter(gui_params(mod, Channel="A_H8259",
+                                    **{"590A shaping in us": "3.0"}))
+    check("channel A ignores the shaping field", close(dev.parameters["tau_nom_s"], 67e-9),
+          dev.parameters["tau_nom_s"])
+
+    print("\n[4] a provisional front end needs the opt-in")
+    try:
+        mod.Device().get_GUIparameter(
+            gui_params(mod, Channel="B_R7154_590A", **{"Front end": "ORTEC_9302"}))
+        check("9302 refused without the opt-in", False, "no exception")
+    except Exception as exc:  # noqa: BLE001
+        check("9302 refused without the opt-in", "provisional" in str(exc).lower(),
+              str(exc)[:70])
+    dev = mod.Device()
+    dev.get_GUIparameter(gui_params(mod, Channel="B_R7154_590A",
+                                    **{"Front end": "ORTEC_9302",
+                                       "Allow provisional tau": True}))
+    check("with the opt-in it resolves", dev.parameters["frontend"] == "ORTEC_9302",
+          dev.parameters["frontend"])
+    # ... but initialize() still refuses it, because the NIM level cannot drive a T7
+    message = ""
+    try:
+        dev.initialize()
+        check("initialize refuses an incompatible front end", False, "no exception")
+    except ValueError as exc:
+        message = str(exc)
+        check("initialize refuses an incompatible front end",
+              "wiring problem" in message, message[:70])
+    check("and says what is wrong", "NIM->TTL" in message or "stretcher" in message,
+          message[:90])
+
+    print("\n[5] the dead-time model can be overridden for diagnostics")
+    dev = mod.Device()
+    dev.get_GUIparameter(gui_params(mod, **{"Dead-time model": "none"}))
+    check("override reaches the spec", dev.parameters["deadtime_model"] == "none",
+          dev.parameters["deadtime_model"])
+
+    print("\n[6] configure() runs the preamble and starts the stream")
+    dev = mod.Device()
+    dev.get_GUIparameter(gui_params(mod))
+    dev.initialize()
+    fake = FakeLJM()
+    base.ljm = fake                       # the driver reaches ljm through the base class
+    dev.handle = 1
+    dev.configure()
+    names = fake.written_names()
+    check("Clock0 disabled first", names[0] == "DIO_EF_CLOCK0_ENABLE" and
+          fake.writes[0][1] == 0, fake.writes[:1])
+    check("all three clocks disabled",
+          all(("DIO_EF_CLOCK%d_ENABLE" % i, 0) in fake.writes for i in (0, 1, 2)),
+          fake.writes[:3])
+    check("counter enabled on CIO0", ("DIO16_EF_ENABLE", 1) in fake.writes)
+    check("EF index 7 written while disabled",
+          names.index("DIO16_EF_INDEX") < len(names) - 1 and
+          fake.registers["DIO16_EF_INDEX"] == 7)
+    check("enable was read back", "DIO16_EF_ENABLE" in fake.reads, fake.reads)
+    check("preamble precedes the counter enable",
+          names.index("DIO_EF_CLOCK0_ENABLE") < names.index("DIO16_EF_INDEX"))
+    check("actual scan rate adopted", dev.parameters["scan_rate_actual_hz"] == 1000.0,
+          dev.parameters.get("scan_rate_actual_hz"))
+    check("100 scans per gate", dev.parameters["scans_per_gate"] == 100,
+          dev.parameters.get("scans_per_gate"))
+    check("stream configured", ("STREAM_CLOCK_SOURCE", 0) in fake.writes)
+
+    print("\n[7] measure() produces the nine columns, correctly")
+    dev.measure()
+    row = dev.call()
+    cols = dict(zip(dev.variables, row))
+    check("nine values returned", len(row) == 9, len(row))
+    # 100 counts/scan x 100 scans = 10000 counts in 0.1 s -> 100 kcps measured
+    check("counts_raw = 10000", cols["counts_raw"] == 10000, cols["counts_raw"])
+    check("dt_s = 0.1 exactly", close(cols["dt_s"], 0.1), cols["dt_s"])
+    check("rate_measured = 100 kcps", close(cols["rate_measured"], 1e5),
+          cols["rate_measured"])
+    check("tau_used recorded", close(cols["tau_used_s"], 67e-9), cols["tau_used_s"])
+    # m = 100 kcps, tau = 67 ns -> C = 1/(1-m*tau) = 1.00674
+    check("correction_factor = 1.0067", abs(cols["correction_factor"] - 1.00674) < 1e-4,
+          cols["correction_factor"])
+    check("rate_corrected = m*C", close(cols["rate_corrected"],
+                                        cols["rate_measured"] * cols["correction_factor"]),
+          cols["rate_corrected"])
+    check("sigma_stat = n/sqrt(N_raw)",
+          close(cols["sigma_stat"], cols["rate_corrected"] / math.sqrt(10000)),
+          cols["sigma_stat"])
+    check("sigma_sys is non-zero and small",
+          0 < cols["sigma_sys"] < 0.01 * cols["rate_corrected"], cols["sigma_sys"])
+    check("flags is a number, not text", isinstance(cols["flags"], float),
+          type(cols["flags"]))
+    check("no flags set on a clean gate", cols["flags"] == 0.0, cols["flags"])
+    check("every value is a number, as SweepMe! needs",
+          all(isinstance(v, (int, float)) for v in row),
+          [type(v).__name__ for v in row])
+
+    print("\n[8] the flag bitfield round-trips")
+    check("bits pack", dtm.flags_to_bits(("LOSS_HIGH", "PROVISIONAL_TAU")) == (1 | 32))
+    check("and unpack", dtm.bits_to_flags(1 | 32) == ["LOSS_HIGH", "PROVISIONAL_TAU"],
+          dtm.bits_to_flags(33))
+    check("an unknown name is not silently dropped",
+          dtm.flags_to_bits(("SOMETHING_NEW",)) == dtm.UNKNOWN_FLAG_BIT)
+    check("and reads back as unknown", "UNKNOWN_FLAG" in dtm.bits_to_flags(1 << 15))
+    check("no flag shares a bit",
+          len(set(dtm.FLAG_BITS.values())) == len(dtm.FLAG_BITS), dtm.FLAG_BITS)
+
+    print("\n[9] each measure() gets a fresh gate inside its own dwell")
+    first = dev.call()[0]
+    dev.measure()
+    second = dev.call()[0]
+    check("both gates hold the same count at a steady rate", first == second,
+          (first, second))
+    check("the counter kept advancing, so these are different gates",
+          fake.scan > 200, fake.scan)
+
+    print("\n[10] a flagged gate reaches the data")
+    # a rate above channel A's 1 Mcps cap
+    hot = FakeLJM(counts_per_scan=1500)         # 1.5e6 cps measured
+    base.ljm = hot
+    dev2 = mod.Device()
+    dev2.get_GUIparameter(gui_params(mod))
+    dev2.initialize()
+    dev2.handle = 1
+    dev2.configure()
+    dev2.measure()
+    cols = dict(zip(dev2.variables, dev2.call()))
+    flags = dtm.bits_to_flags(int(cols["flags"]))
+    check("RATE_ABOVE_CAP reaches the column", "RATE_ABOVE_CAP" in flags, flags)
+    check("and the rate is still reported", cols["rate_corrected"] > 0,
+          cols["rate_corrected"])
+
+    print("\n[11] a refused gate still records the raw columns")
+    # channel B past the paralyzable turnover
+    turn = FakeLJM(counts_per_scan=200)         # 200 kcps, past 167 kcps worst case
+    base.ljm = turn
+    dev3 = mod.Device()
+    dev3.get_GUIparameter(gui_params(mod, Channel="B_R7154_590A",
+                                     **{"590A shaping in us": "0.5"}))
+    dev3.initialize()
+    dev3.handle = 1
+    dev3.configure()
+    check("channel B enabled CIO1", ("DIO17_EF_ENABLE", 1) in turn.writes)
+    dev3.measure()
+    cols = dict(zip(dev3.variables, dev3.call()))
+    flags = dtm.bits_to_flags(int(cols["flags"]))
+    check("AMBIGUOUS reaches the column", "AMBIGUOUS" in flags, flags)
+    check("raw counts still recorded", cols["counts_raw"] == 20000, cols["counts_raw"])
+    check("measured rate still recorded", close(cols["rate_measured"], 2e5),
+          cols["rate_measured"])
+    check("but no corrected rate is claimed", math.isnan(cols["rate_corrected"]),
+          cols["rate_corrected"])
+    check("nor an uncertainty", math.isnan(cols["sigma_sys"]), cols["sigma_sys"])
+
+    print("\n[12] unconfigure stops the stream and leaves no counter enabled")
+    base.ljm = turn
+    before = turn.stopped
+    dev3.unconfigure()
+    check("stream stopped", turn.stopped == before + 1, turn.stopped)
+    check("counter disabled on the way out", turn.registers.get("DIO17_EF_ENABLE") == 0,
+          turn.registers.get("DIO17_EF_ENABLE"))
+    check("a second unconfigure is harmless", dev3.unconfigure() is None)
+
+    print("\n[13] measure() before configure() is refused, not silently wrong")
+    dev4 = mod.Device()
+    dev4.get_GUIparameter(gui_params(mod))
+    try:
+        dev4.measure()
+        check("refused", False, "no exception")
+    except RuntimeError as exc:
+        check("refused", "before configure" in str(exc))
+
+    print("\n" + ("%d FAILED" % len(failures) if failures else "all checks passed"))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

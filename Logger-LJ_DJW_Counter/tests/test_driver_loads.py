@@ -1,10 +1,12 @@
-"""End-to-end load of the counter driver under whatever pysweepme is installed.
+"""Load the counter driver through pysweepme and check its declared surface.
 
-No LabJack hardware and no native LabJackM.dll are needed: the vendored LJM
-wrapper reports the missing DLL and imports anyway, so loading, GUI-parameter
-parsing, the CIO->DIO translation in configure(), and the Hz conversion in
-measure() can all be exercised. The two base class methods that actually reach
-the device are stubbed where a test needs to see what is passed to them.
+Loading and metadata only. The GUI parsing, acquisition and correction behaviour
+are covered by test_measure.py, which drives the semantic functions against a
+fake device; this file is the narrower question of whether SweepMe! can pick the
+driver up at all and what it advertises when it does.
+
+No LabJack hardware and no native LabJackM.dll needed: the vendored LJM wrapper
+reports the missing DLL and imports anyway.
 
 Needs pysweepme and numpy. To check a specific SweepMe! line, point a throwaway
 venv at the matching pysweepme -- 1.5.6.17 is the newest of the 1.5.6 line on
@@ -30,14 +32,6 @@ def check(label, cond, detail=""):
         failures.append(label)
 
 
-def base_params(gui, **overrides):
-    """A GUI parameter dict as SweepMe! would hand it over."""
-    params = dict(gui)
-    params["Port"] = "T4:SN440017833"
-    params.update(overrides)
-    return params
-
-
 def main():
     try:
         import pysweepme
@@ -61,127 +55,84 @@ def main():
     mod = DeviceManager.get_driver_module(DRIVER_DIR, DRIVER_NAME)
     check("module loaded", mod is not None)
     check("module exposes Device", hasattr(mod, "Device"))
-    check(
-        "BaseClass loaded under driver-qualified name",
-        DRIVER_NAME + ".BaseClass" in sys.modules,
-    )
     expected_fallback = not hasattr(pysweepme, "load_source")
     used_fallback = getattr(mod.load_source, "__module__", "") != "pysweepme._utils"
-    check(
-        "load_source branch matches this pysweepme",
-        used_fallback == expected_fallback,
-        "used fallback=%s, expected=%s" % (used_fallback, expected_fallback),
-    )
+    check("load_source branch matches this pysweepme",
+          used_fallback == expected_fallback,
+          "used fallback=%s, expected=%s" % (used_fallback, expected_fallback))
 
-    print("\n[2] declared metadata")
+    print("\n[2] every helper module loads under a driver-qualified name")
+    # so two Labjack drivers installed side by side cannot collide in sys.modules
+    for helper in ("BaseClass", "html_docu", "t7_stream", "channels", "deadtime"):
+        check("%s loaded as %s.%s" % (helper, DRIVER_NAME, helper),
+              DRIVER_NAME + "." + helper in sys.modules)
+    check("and none of them under a bare name",
+          not any(h in sys.modules for h in ("t7_stream", "channels", "deadtime")),
+          [h for h in ("t7_stream", "channels", "deadtime") if h in sys.modules])
+
+    print("\n[3] declared metadata")
     dev = mod.Device()
     check("shortname set", dev.shortname == "LJ Counter", dev.shortname)
-    check(
-        "description is non-empty HTML",
-        isinstance(dev.description, str) and "<" in dev.description,
-    )
+    check("description is non-empty HTML",
+          isinstance(dev.description, str) and "<h3>" in dev.description)
+    check("the description warns about terminating channel A",
+          "50-ohm-terminate" in dev.description, "not mentioned")
+    check("and about the paralyzable turnover", "turns over" in dev.description)
+
+    print("\n[4] the nine output columns")
+    dtm = sys.modules[DRIVER_NAME + ".deadtime"]
+    check("variables are the nine columns",
+          dev.variables == list(dtm.Correction.COLUMNS), dev.variables)
+    check("units are declared for each", len(dev.units) == len(dev.variables))
+    check("plottype and savetype line up",
+          len(dev.plottype) == 9 and len(dev.savetype) == 9)
+
+    print("\n[5] the GUI fields the stream path needs")
     gui = dev.set_GUIparameter()
-    for field in (
-        "Counter read pins",
-        "Count time s",
-        "Correct counting to Hz",
-        "Bus time correction in s",
-        "Override clock",
-    ):
+    for field in ("Channel", "Gate time in s", "Scan rate in Hz", "Dead-time model",
+                  "Front end", "590A shaping in us", "Allow provisional tau"):
         check("declares %r" % field, field in gui)
+    check("Channel offers both detector chains",
+          set(gui["Channel"]) == {"A_H8259", "B_R7154_590A"}, gui["Channel"])
+    check("Front end offers all three, plus the default",
+          set(gui["Front end"]) >= {"ORTEC_590A", "ORTEC_9302", "SRS_SR400"},
+          gui["Front end"])
+    check("shaping offers the switch positions",
+          gui["590A shaping in us"] == ["0.5", "1.5", "3.0"], gui["590A shaping in us"])
+    check("provisional tau is off by default", gui["Allow provisional tau"] is False)
 
-    print("\n[3] GUI parsing")
-    dev.get_GUIparameter(base_params(gui))
-    check(
-        "serial number parsed",
-        dev.parameters["serial number"] == 440017833,
-        dev.parameters["serial number"],
-    )
-    check("counter pins parsed", dev.counter_pins == ["CIO0"], dev.counter_pins)
-    check("count time parsed", dev.count_time == 1.0, dev.count_time)
-    check("bus correction parsed", dev.bus_correction == 30e-6, dev.bus_correction)
-    check("override clock parsed", dev.override_clock is True, dev.override_clock)
-    check("variables from pin names", dev.variables == ["CIO0"], dev.variables)
-    # variables must be a copy: configure() rebinds counter_pins to DIO names
-    # and the columns should keep the GUI-chosen names
-    check("variables is not an alias of counter_pins", dev.variables is not dev.counter_pins)
+    # the command-response parameters are gone on purpose
+    for gone in ("Counter read pins", "Count time s", "Correct counting to Hz",
+                 "Bus time correction in s", "Override clock"):
+        check("%r no longer offered" % gone, gone not in gui)
 
-    print("\n[4] units track the Hz conversion")
-    # regression: the flag used to be parsed after units were set, so rates came
-    # out labelled as if they were raw counts
-    dev_hz = mod.Device()
-    dev_hz.get_GUIparameter(base_params(gui, **{"Correct counting to Hz": True}))
-    check("units are Hz when converting", dev_hz.units == ["Hz"], dev_hz.units)
+    print("\n[6] what replaced them")
+    # Hz is no longer a toggle: rates are always per second, and labelled so
+    check("rate columns are always in 1/s",
+          dev.units[dev.variables.index("rate_measured")] == "1/s" and
+          dev.units[dev.variables.index("rate_corrected")] == "1/s", dev.units)
+    # the bus-time correction existed to patch a host-timed gate; dt now comes
+    # from CORE_TIMER, so there is nothing to patch
+    check("dt_s is a measured column, not a fudge factor",
+          "dt_s" in dev.variables and dev.units[dev.variables.index("dt_s")] == "s")
+    # the clock override is no longer optional -- the preamble always runs
+    ts = sys.modules[DRIVER_NAME + ".t7_stream"]
+    check("the clock preamble is unconditional",
+          [n for n, _ in ts.CLOCK_PREAMBLE] ==
+          ["DIO_EF_CLOCK0_ENABLE", "DIO_EF_CLOCK1_ENABLE", "DIO_EF_CLOCK2_ENABLE"],
+          ts.CLOCK_PREAMBLE)
 
-    dev_raw = mod.Device()
-    dev_raw.get_GUIparameter(base_params(gui, **{"Correct counting to Hz": False}))
-    check("units are blank for raw counts", dev_raw.units == [""], dev_raw.units)
-
-    dev_multi = mod.Device()
-    dev_multi.get_GUIparameter(
-        base_params(gui, **{"Counter read pins": "CIO0, CIO1", "Correct counting to Hz": True}),
-    )
-    check("one unit per pin", dev_multi.units == ["Hz", "Hz"], dev_multi.units)
-    check("one variable per pin", dev_multi.variables == ["CIO0", "CIO1"], dev_multi.variables)
-
-    print("\n[5] empty pin list is rejected")
-    dev_empty = mod.Device()
-    try:
-        dev_empty.get_GUIparameter(base_params(gui, **{"Counter read pins": ""}))
-        check("empty pin list raises", False, "no exception raised")
-    except ValueError as exc:
-        check("empty pin list raises", "specify counter pins" in str(exc), exc)
-
-    print("\n[6] configure() translates CIO to DIO without touching the columns")
-    dev_cfg = mod.Device()
-    dev_cfg.get_GUIparameter(base_params(gui, **{"Counter read pins": "CIO0, CIO3"}))
-    dev_cfg.dev_type = "T4"
-    passed = {}
-    dev_cfg.set_pins_to_hs_counter = lambda pins, override_clock=True: passed.update(
-        pins=list(pins), override_clock=override_clock,
-    )
-    dev_cfg.configure()
-    check("counter pins translated to DIO", passed.get("pins") == ["DIO16", "DIO19"], passed.get("pins"))
-    check("override_clock forwarded", passed.get("override_clock") is True, passed.get("override_clock"))
-    check("variables still the GUI names", dev_cfg.variables == ["CIO0", "CIO3"], dev_cfg.variables)
-
-    print("\n[7] measure() converts counts to a rate")
-    # read_counter_pins() is the boundary that needs hardware, so stub it and
-    # check only the arithmetic this driver adds on top
-    import numpy as np
-
-    dev_m = mod.Device()
-    dev_m.get_GUIparameter(
-        base_params(gui, **{"Counter read pins": "CIO0, CIO1", "Count time s": 2.0,
-                            "Correct counting to Hz": True}),
-    )
-    dev_m.read_counter_pins = lambda count_time, bus_correction=0: np.array([100, 250])
-    dev_m.measure()
-    check("counts divided by gate time", list(dev_m.call()) == [50.0, 125.0], dev_m.call())
-
-    dev_n = mod.Device()
-    dev_n.get_GUIparameter(
-        base_params(gui, **{"Counter read pins": "CIO0, CIO1", "Count time s": 2.0,
-                            "Correct counting to Hz": False}),
-    )
-    dev_n.read_counter_pins = lambda count_time, bus_correction=0: np.array([100, 250])
-    dev_n.measure()
-    check("raw counts passed through unchanged", list(dev_n.call()) == [100, 250], dev_n.call())
-
-    # the gate time handed to read_counter_pins must be the configured one; the
-    # bus correction is applied inside the base class, not here
-    seen = {}
-
-    def spy(count_time, bus_correction=0):
-        seen.update(count_time=count_time, bus_correction=bus_correction)
-        return np.array([10, 20])
-
-    dev_s = mod.Device()
-    dev_s.get_GUIparameter(base_params(gui, **{"Counter read pins": "CIO0, CIO1"}))
-    dev_s.read_counter_pins = spy
-    dev_s.measure()
-    check("count time forwarded", seen.get("count_time") == 1.0, seen.get("count_time"))
-    check("bus correction forwarded", seen.get("bus_correction") == 30e-6, seen.get("bus_correction"))
+    print("\n[7] the base class is untouched and still complete")
+    base = sys.modules[DRIVER_NAME + ".BaseClass"]
+    check("connect/disconnect still provided",
+          hasattr(base.LabjackBaseClass, "connect") and
+          hasattr(base.LabjackBaseClass, "disconnect"))
+    # the driver no longer uses these, but they are upstream's and stay untouched
+    check("upstream counter helpers still present",
+          hasattr(base.LabjackBaseClass, "set_pins_to_hs_counter") and
+          hasattr(base.LabjackBaseClass, "read_counter_pins"))
+    check("Device no longer has configure_counter",
+          not hasattr(mod.Device, "configure_counter"))
 
     print("\n" + ("%d FAILED" % len(failures) if failures else "all checks passed"))
     return 1 if failures else 0

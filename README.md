@@ -6,7 +6,7 @@ hardware (T4 / T7), kept together because they share three files verbatim.
 | Driver | Reads | Notes |
 |---|---|---|
 | [`Logger-LJ_ADC_DJW`](Logger-LJ_ADC_DJW/) | Analog (AIN) and digital (DIO) inputs, including AIN extended functions | [README](Logger-LJ_ADC_DJW/README.md), [tests](Logger-LJ_ADC_DJW/tests/) |
-| [`Logger-LJ_DJW_Counter`](Logger-LJ_DJW_Counter/) | High-speed counter pins, optionally converted to Hz | [README](Logger-LJ_DJW_Counter/README.md), [tests](Logger-LJ_DJW_Counter/tests/) |
+| [`Logger-LJ_DJW_Counter`](Logger-LJ_DJW_Counter/) | PMT photon counting on the T7 high-speed counter: hardware-gated by stream differencing, with per-channel dead-time correction | [README](Logger-LJ_DJW_Counter/README.md), [tests](Logger-LJ_DJW_Counter/tests/) |
 
 Both derive from SweepMe! GmbH drivers in
 [SweepMe/instrument-drivers](https://github.com/SweepMe/instrument-drivers),
@@ -61,17 +61,14 @@ corrected to `# Type: Logger`.
 
 [`docs/`](docs/) holds the design material behind the counter driver's move from
 command-response to hardware-clocked stream acquisition, plus the derivation
-scripts the numbers came from. Start with
-[`CLAUDE_CODE_BRIEF.md`](docs/CLAUDE_CODE_BRIEF.md).
+scripts the numbers came from.
 
-One reconciliation to know about: the three documents quote different dead-time
-uncertainties, and therefore different accuracy ceilings — ±32 ns / 308 kcps in
-the brief, ±13 ns / 800 kcps in the loopback document, and `τ ≈ 110–130 ns` /
-~1.5 Mcps in §2.6 of the spec. Since `∂n/∂τ = n²` exactly, the ceiling is just
-`target/δτ`, so these are one model at three states of knowledge about τ rather
-than three competing claims. §2.6 is the post-calibration case but doesn't say
-so. **The brief governs** — it is marked final, and its numbers are the ones
-`docs/analysis/apriori.py` reproduces.
+**Start with [`docs/README.md`](docs/README.md).** Four documents accumulated,
+each superseding parts of the ones before it, and that file is the
+reconciliation: which parameters actually govern, what is dead, and where the
+documents are internally inconsistent or approximate. Communique 4
+([`CLAUDE_CODE_CHANNELS.md`](docs/CLAUDE_CODE_CHANNELS.md)) is the authority on
+dead time, model type, pins and rate limits.
 
 ## Tests
 
@@ -84,6 +81,7 @@ python Logger-LJ_ADC_DJW/tests/test_load_source_shim.py
 python Logger-LJ_ADC_DJW/tests/test_driver_loads.py
 python Logger-LJ_DJW_Counter/tests/test_load_source_shim.py
 python Logger-LJ_DJW_Counter/tests/test_driver_loads.py
+python Logger-LJ_DJW_Counter/tests/test_measure.py
 python Logger-LJ_DJW_Counter/tests/test_channels.py
 python Logger-LJ_DJW_Counter/tests/test_frontends.py
 python Logger-LJ_DJW_Counter/tests/test_t7_stream.py

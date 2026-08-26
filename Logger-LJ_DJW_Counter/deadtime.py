@@ -54,6 +54,47 @@ RATE_ABOVE_CAP = "RATE_ABOVE_CAP"          # above the channel's documented cap
 PROVISIONAL_TAU = "PROVISIONAL_TAU"        # front end not datasheet-confirmed
 SATURATED = "SATURATED"                    # sweep-level: m fell as drive rose
 
+# Flags travel as strings inside the driver, but reach a data file as a single
+# integer -- the brief specifies a bitfield, and a text column is awkward to plot
+# or filter on. Bits are append-only: never renumber one, or old data files stop
+# meaning what they said.
+FLAG_BITS = {
+    LOSS_HIGH: 1 << 0,
+    LOSS_OUT_OF_RANGE: 1 << 1,
+    TAU_INCONSISTENT: 1 << 2,
+    AMBIGUOUS: 1 << 3,
+    RATE_ABOVE_CAP: 1 << 4,
+    PROVISIONAL_TAU: 1 << 5,
+    SATURATED: 1 << 6,
+    # raised by the acquisition layer, carried through so one column covers both
+    "TIMING_FAULT": 1 << 7,
+    "LJM_DUMMY_SEEN": 1 << 8,
+    "DEVICE_BACKLOG": 1 << 9,
+    "FRONTEND_INCOMPATIBLE": 1 << 10,
+    "FRONTEND_HAS_OWN_COUNTER": 1 << 11,
+}
+UNKNOWN_FLAG_BIT = 1 << 15
+
+
+def flags_to_bits(flags):
+    """Pack flag names into the bitfield that goes in the data column.
+
+    An unrecognised name sets a single catch-all bit rather than being dropped:
+    losing the fact that *something* was flagged is worse than not knowing which.
+    """
+    bits = 0
+    for flag in flags:
+        bits |= FLAG_BITS.get(flag, UNKNOWN_FLAG_BIT)
+    return bits
+
+
+def bits_to_flags(bits):
+    """Unpack a bitfield, for reading old data files back."""
+    names = sorted(name for name, bit in FLAG_BITS.items() if bits & bit)
+    if bits & UNKNOWN_FLAG_BIT:
+        names.append("UNKNOWN_FLAG")
+    return names
+
 
 class DeadTimeError(Exception):
     """Raised for a correction that cannot be attempted at all."""

@@ -177,9 +177,10 @@ path — its microsecond dead time makes the T7's nanosecond limits irrelevant.
 | Loopback ladders, PWM sequencing, sidecar | [`loopback_selftest.py`](../Logger-LJ_DJW_Counter/loopback_selftest.py) | done |
 | Dead-time correction, exact bands, flags, guards | [`deadtime.py`](../Logger-LJ_DJW_Counter/deadtime.py) | done |
 | Sweep-level monotonicity / `SATURATED` | `deadtime.py` | done |
-| `measure()` on the stream path | `main.py` | **next** |
+| `measure()` on the stream path | [`main.py`](../Logger-LJ_DJW_Counter/main.py) | done |
 
-`measure()` is still on the old command-response path.
+All of it is wired: `measure()` runs on the stream path, and the old
+command-response gate is gone. Nothing has yet run against a real T7.
 
 The correction layer carries **no scipy dependency**, as anticipated. Type II
 needs Lambert W₀, but substituting `u = nτ`, `y = mτ` turns the inversion into

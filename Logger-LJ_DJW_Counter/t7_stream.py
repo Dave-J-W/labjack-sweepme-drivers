@@ -365,6 +365,24 @@ class StreamCounter:
 
     # -- reading --
 
+    def reset_gate_boundary(self):
+        """Drop carried scans so the next gate starts from the next scan read.
+
+        For a swept measurement this is what keeps a gate inside one sweep point.
+        The stream runs continuously, so whatever is carried over spans the
+        settling after the last change; discarding it means the gate that follows
+        lies wholly within the dwell.
+
+        The cost is one extra read: a gate needs the scan at both of its edges,
+        so having thrown away the opening edge, the next one has to be
+        re-established. Each measurement therefore spans about two gate times,
+        of which one is measured and one is discarded settling.
+        """
+        dropped = len(self._carry_counter)
+        self._carry_counter = []
+        self._carry_timer = []
+        return dropped
+
     def read_gates(self):
         """Read one buffer and return whatever gates it completed.
 

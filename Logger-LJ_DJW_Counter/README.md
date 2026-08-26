@@ -122,20 +122,20 @@ neither — it prefers `pysweepme.load_source` when present and otherwise carrie
 a local `importlib` equivalent, including the `sys.modules` registration the
 driver-qualified base class load needs. Identical to the sibling driver's shim.
 
-## Streamed acquisition (in progress)
+## Streamed acquisition
 
-`measure()` currently reads by command-response and times the gate with
-`time.sleep()`, which puts USB and OS scheduling jitter — 0.3–1 ms, with long
-tails — directly into the rate. At a 1 s gate that is tolerable; at 0.1 s it is a
-0.3–1 % error, and it is the dominant error term below ~100 kcps.
+`measure()` runs on the stream path. It used to read by command-response and time
+the gate with `time.sleep()`, which put USB and OS scheduling jitter — 0.3–1 ms,
+with long tails — directly into the rate: 0.3–1 % at a 0.1 s gate, and the
+dominant error term below ~100 kcps.
 
-The replacement is hardware-clocked stream plus counter differencing: the
-device's crystal triggers every scan, the counter free-runs, and the gate is
-defined entirely by *which two scans get subtracted*. Host timing cannot enter
-the measurement, and nothing is ever reset so there is no blind window.
-Rationale and register-level detail in [docs/](../docs/).
+Now the device's crystal triggers every scan, the counter free-runs, and the gate
+is defined entirely by *which two scans get subtracted*. Host timing cannot enter
+the measurement, and nothing is ever reset so there is no blind window. `dt_s` is
+read from `CORE_TIMER` rather than assumed. Rationale and register-level detail
+in [docs/](../docs/).
 
-Four modules are in place, with the driver still on the old path for now:
+Four modules do the work:
 
 | Module | Contents |
 |---|---|
@@ -150,7 +150,49 @@ repository root would simply not exist once the folder is copied into the
 `Drivers` directory — and the base class stays byte-identical to upstream and to
 the sibling ADC driver, which is worth keeping true.
 
-Still to come: wiring `measure()` onto `StreamCounter`.
+The base class's own `set_pins_to_hs_counter()` and `read_counter_pins()` are no
+longer used by this driver — they are the command-response path. They stay
+untouched, because that file is byte-identical to upstream.
+
+### GUI parameters, and what happened to the old ones
+
+| Field | Notes |
+|---|---|
+| `Channel` | `A_H8259` (CIO0) or `B_R7154_590A` (CIO1). Selects pin, τ and model together |
+| `Gate time in s` | Integration time. Each point spans about **twice** this — see below |
+| `Scan rate in Hz` | Stream rate; the device's achieved rate is read back and used |
+| `Dead-time model` | Defaults to the channel's own. `none` records uncorrected rates |
+| `Front end` | Channel B's electronics |
+| `590A shaping in us` | **Must match the hardware.** Ignored for front ends without a shaping control |
+| `Allow provisional tau` | Required for the 9302 and SR400 |
+
+Five parameters were removed, each because the stream path makes it unnecessary
+rather than because it was dropped:
+
+- **`Counter read pins`** → replaced by `Channel`. Communique 4 requires exactly
+  one counter enabled at a time, so a multi-pin list is no longer meaningful; and
+  the pin now arrives with its τ and model attached, which is the point.
+- **`Correct counting to Hz`** → gone as a toggle. Rates are always per second
+  now, in columns labelled `1/s`, so the ambiguity the old blank unit created
+  cannot recur.
+- **`Bus time correction in s`** → gone. It existed to patch up a host-timed
+  gate; `dt_s` is now measured from `CORE_TIMER`, so there is nothing to patch.
+- **`Count time s`** → renamed `Gate time in s`.
+- **`Override clock`** → no longer optional. The preamble disables all three
+  clocks unconditionally, because Clock0's factory default is enabled and blocks
+  both CIO0 and CIO1.
+
+### Why each point takes about two gate times
+
+`measure()` resets the gate boundary before acquiring. The stream runs
+continuously, so whatever is already buffered spans the settling after the last
+sweep change; discarding it means the measured gate lies wholly inside the
+settled dwell. A gate needs the scan at both of its edges, so having thrown away
+the opening edge, the next has to be re-established — one gate discarded, one
+measured. Set `Gate time in s` accordingly.
+
+If several gates have accumulated (a slow host), the freshest is used and
+`DEVICE_BACKLOG` is flagged rather than the older ones being silently dropped.
 
 ### Dead-time correction
 
@@ -323,6 +365,7 @@ records writes and serves synthetic scans.
 ```bash
 python tests/test_load_source_shim.py
 python tests/test_driver_loads.py
+python tests/test_measure.py
 python tests/test_channels.py
 python tests/test_frontends.py
 python tests/test_t7_stream.py
@@ -330,7 +373,16 @@ python tests/test_deadtime.py
 python tests/test_loopback_selftest.py
 ```
 
-8, 27, 59, 67, 86, 104 and 104 checks. `test_deadtime.py` additionally
+`test_measure.py` is the wiring test: it loads `main.py` exactly as SweepMe!
+would, substitutes a fake LJM into the base class, and drives
+`get_GUIparameter` → `initialize` → `configure` → `measure` → `call` →
+`unconfigure` without a LabJack. It checks that the clock preamble reaches the
+device in the right order, that a 10 000-count gate comes back as 100 kcps with
+`C = 1.0067`, that `flags` arrives as a number rather than text, and that a
+refused gate still records `counts_raw` and `rate_measured` while reporting NaN
+for the corrected rate.
+
+`test_deadtime.py` additionally
 cross-checks the scipy-free inversion against `scipy.special.lambertw` when scipy
 is importable, and skips that one check when it is not. Between them: the
 `load_source` shim on both
