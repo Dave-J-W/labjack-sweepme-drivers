@@ -25,26 +25,54 @@
 # SOFTWARE.
 
 # SweepMe! device class
-# Type: Switch
+# Type: Logger
 # Device: Labjack T-series
 
-import imp
 import os
+import sys
+
 # adding the libs folder to path is needed so that the BaseClass can find the labjack ljm package
 from pysweepme.FolderManager import addFolderToPATH
 addFolderToPATH()
+
+try:
+    # pysweepme >= 1.6.1.1 exports this; SweepMe! 1.6.x and newer bundle it
+    from pysweepme import load_source
+except ImportError:
+    # SweepMe! 1.5.6 ships a pysweepme with no load_source anywhere, and the
+    # imp.load_source this driver originally used was removed from the stdlib in
+    # Python 3.12. Depend on neither: importlib does the same job and has been
+    # stdlib on every Python SweepMe! has shipped. Keep the sys.modules
+    # registration, because the BaseClass is deliberately loaded under a
+    # driver-name-qualified name.
+    import importlib.machinery
+    import importlib.util
+    import types
+
+    def load_source(modname: str, filename: str) -> types.ModuleType:
+        """Load a .py file as a module registered in sys.modules under modname."""
+        loader = importlib.machinery.SourceFileLoader(modname, filename)
+        spec = importlib.util.spec_from_file_location(modname, filename, loader=loader)
+        if spec is None:
+            msg = f"Failed to import from {filename}"
+            raise ImportError(msg)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module.__name__] = module
+        loader.exec_module(module)
+        return module
 
 main_path = os.path.dirname(os.path.abspath(__file__))
 driver_name = os.path.basename(main_path)
 
 # We assign a module name that depends on the driver name to make sure each driver imports its own version
 # of the Base class as this reduces friction when SweepMe! labjack drivers use different versions of the base class.
-Labjack_T_Series_BaseClass = imp.load_source(driver_name + ".BaseClass",
-                                             main_path + os.sep + "Labjack_T_Series_BaseClass.py")
-html_docu = imp.load_source(driver_name + ".html_docu", main_path + os.sep + "html_docu.py")
+Labjack_T_Series_BaseClass = load_source(driver_name + ".BaseClass",
+                                         main_path + os.sep + "Labjack_T_Series_BaseClass.py")
+html_docu = load_source(driver_name + ".html_docu", main_path + os.sep + "html_docu.py")
+
 
 class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
-    """ the Class that will be used by the switch module to control the instrument.
+    """ the Class that will be used by the logger module to control the instrument.
         Only semantic functions are called by SweepMe!"""
 
     description = html_docu.html_driver_descript
@@ -70,8 +98,9 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
             "Correct counting to Hz": True,
             "": None,
             "Bus time correction in s": 30e-6,
-            "Override clock": True   }
-        
+            "Override clock": True,
+        }
+
         # "Prevent overwrite of Output by read/analogue"
         return GUIparameter
 
@@ -92,13 +121,21 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         if not self.counter_pins:
             raise ValueError("Please specify counter pins or disable logger")
 
-        self.variables = self.counter_pins
-        self.units = [""] * len(self.variables)
+        # a copy, not an alias: configure() rebinds self.counter_pins to the
+        # DIO-translated names, and the columns should keep the names as chosen
+        # in the GUI
+        self.variables = list(self.counter_pins)
 
         self.count_time = float(parameter["Count time s"])
         self.bus_correction = float(parameter["Bus time correction in s"])
         self.override_clock = bool(parameter['Override clock'])
         self.correct_to_hz = bool(parameter["Correct counting to Hz"])
+
+        # measure() divides by the gate time when this is set, so the values are
+        # a rate and not a total. This has to be read after correct_to_hz is
+        # parsed, and it has to be labelled: unlabelled rates are
+        # indistinguishable from raw counts once they are in a data file.
+        self.units = ["Hz" if self.correct_to_hz else ""] * len(self.variables)
 
     def configure(self):
         # CIOxxx not accepted by counter & EF pin set commands. Translate
@@ -115,10 +152,10 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
                                               bus_correction=self.bus_correction)
         if self.correct_to_hz:
             tmp = tmp/self.count_time
-            
+
         self.results = tmp
-        
+
     def call(self):
         """
-        """        
+        """
         return list(self.results)
