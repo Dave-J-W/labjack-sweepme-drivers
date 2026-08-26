@@ -37,7 +37,13 @@ html_driver_descript = f"""
       <li><i>A_H8259</i>: Hamamatsu H8259 counting head on CIO0. tau ~ 67 ns,
       non-paralyzable, useful to ~800 kcps at 1 %.</li>
       <li><i>B_R7154_590A</i>: R7154 + ORTEC 590A on CIO1. tau ~ 1.1 us,
-      <b>paralyzable</b>, useful to ~14 kcps at 1 %.</li>
+      <b>paralyzable</b>. The dead-time correction is <b>withheld by default</b>
+      on this channel: tau is known only to a factor of two, and the paralyzable
+      inversion diverges near the turnover, so correcting is worse than reporting
+      the raw rate (10 % error at 64 kcps corrected against 115 kcps
+      uncorrected). The raw rate is reported, every gate is flagged
+      TAU_BAND_PAST_BREAKEVEN, and the expected shortfall appears in the
+      loss_expected column. Work below ~10 kcps, where it is under 1 %.</li>
     </ul></li>
     <li><b>Gate time in s</b> - integration time per point. Each measurement spans about
     twice this: one gate is discarded so that the measured gate lies wholly inside the
@@ -45,16 +51,32 @@ html_driver_descript = f"""
     <li><b>Scan rate in Hz</b> - stream scan rate. 1000 Hz is 4 ksamples/s, 4 % of the
     T7's budget, and re-bins to any multiple of 1 ms afterwards. The rate the device
     actually achieves is read back and used.</li>
-    <li><b>Dead-time model</b> - leave as configured to take the channel's own model.
-    Set <i>none</i> to record uncorrected rates for diagnostics.</li>
+    <li><b>Dead-time model</b> - leave as configured to take the channel's own
+    model, which on channel B means the correction is withheld. Setting
+    <i>type2</i> explicitly overrides that, and the gate stays flagged so the
+    data records that it was corrected outside break-even.</li>
     <li><b>Front end</b> - channel B's electronics. Leave as configured for the installed
-    590A. The ORTEC 9302 and Stanford SR400 entries carry <b>provisional</b> dead times
-    that have not been confirmed against their datasheets.</li>
+    590A. The 9302's figures come from its manual; the Stanford SR400 entry is still
+    <b>provisional</b> and needs the opt-in below.</li>
     <li><b>590A shaping in us</b> - the shaping switch position. <b>This must match the
-    hardware:</b> tau is about 2.2x the shaping time, so a wrong setting scales every
-    corrected rate on channel B. Ignored for front ends without a shaping control.</li>
+    hardware, and has no default:</b> tau is about 2.2x the shaping time, so a wrong
+    setting scales every rate on channel B and nothing in the data would look wrong.
+    Ignored for front ends without a shaping control.</li>
     <li><b>Allow provisional tau</b> - required to select a front end whose dead time is
-    unconfirmed. Every gate is then flagged, so the data stays identifiable.</li>
+    unconfirmed, which today means only the SR400. Every gate is then flagged, so the
+    data stays identifiable.</li>
+    </ul>
+
+    <p>Action: <b>verify_deadtime_branch</b></p>
+    <p>A paralyzable dead time makes the measured rate peak at 1/(e*tau) and then
+    <i>fall</i>, so past the peak one measured rate maps to two true rates and the driver
+    would report the lower one while the light got brighter. No amount of inspecting the
+    count stream resolves that. This action measures, asks you to reduce the flux by a
+    known factor, measures again, and reports which branch you are on: rate fell means the
+    principal branch, rate rose means SATURATED, barely moved means too close to the
+    turnover. Two gates and one attenuator move. It declines on a type I channel, which
+    is monotonic and has no branch to resolve.</p>
+    <ul>
     </ul>
 
     <p>Loopback self-test inputs - see the action below:</p>
@@ -104,19 +126,29 @@ html_driver_descript = f"""
     <p>Outputs, per gate:</p>
     <ul>
     <li><b>counts_raw</b>, <b>dt_s</b>, <b>rate_measured</b> - the measurement, uncorrected.
-    dt_s is measured from CORE_TIMER, not assumed.</li>
+    dt_s comes from the scan clock; CORE_TIMER independently checks it.</li>
     <li><b>tau_used_s</b>, <b>correction_factor</b>, <b>rate_corrected</b> - the correction
     and what it was made with.</li>
     <li><b>sigma_stat</b> - counting statistics, n/sqrt(N_raw). Dead time makes the raw
     counts sub-Poissonian in a way that cancels the correction's variance inflation, so
     the raw count is the right denominator.</li>
+    <li><b>loss_expected</b> - the fraction by which the RAW measured rate is
+    expected to be low. Advisory, reported whether or not the correction was
+    applied, and unlike the correction it cannot blow up.</li>
+    <li><b>counter_abs</b>, <b>core_timer_abs</b> - the absolute cumulative values
+    at the gate's closing scan. Differences alone cannot tell a 32-bit wrap from a
+    gap in the stream; these can, offline, and they allow re-binning.</li>
+    <li><b>m_tau_max</b> - how close the gate sits to the paralyzable cliff; 1/e
+    (0.368) is the turnover.</li>
     <li><b>sigma_sys</b> - the dead-time uncertainty, from the exact tau bounds. This is a
     <b>scale error, fully correlated along a sweep</b>: report it separately and do not
     add it in quadrature when averaging gates, because it does not average down.</li>
     <li><b>flags</b> - bitfield. 1 loss&gt;5%, 2 loss&gt;20%, 4 tau inconsistent,
     8 ambiguous, 16 above rate cap, 32 provisional tau, 64 saturated, 128 timing fault,
     256 dropped samples, 512 device backlog, 1024 front end incompatible,
-    2048 front end has its own counter.</li>
+    2048 front end has its own counter, 4096 near turnover, 8192 response not
+    modelled, 16384 baseline restorer degraded, 65536 tau band past
+    break-even.</li>
     </ul>
 
     <p>Two things bite in hardware, and neither is correctable in software:</p>

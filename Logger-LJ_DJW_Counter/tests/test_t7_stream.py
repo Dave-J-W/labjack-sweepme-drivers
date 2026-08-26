@@ -144,7 +144,8 @@ check("rate", close(gates[0].rate_measured, 100000.0), gates[0].rate_measured)
 check("no flags", gates[0].flags == (), gates[0].flags)
 
 # 100 scans cannot make a gate: differencing needs both edges
-gates0, consumed0 = ts.gates_from_scans(ramp(0, 100, 100), ramp(0, 40000, 100), 100)
+gates0, consumed0 = ts.gates_from_scans(ramp(0, 100, 100), ramp(0, 40000, 100), 100,
+                                       scan_rate_actual=1000.0)
 check("100 scans yield no gate", len(gates0) == 0 and consumed0 == 0, (len(gates0), consumed0))
 
 # two gates need 201
@@ -161,32 +162,91 @@ ticks_w = ramp(U32 - 40000 * 3, 40000, 101)   # timer wraps mid-gate too
 gates_w, _ = ts.gates_from_scans(counts_w, ticks_w, 100, scan_rate_actual=1000.0)
 check("count correct across counter wrap", gates_w[0].counts_raw == 10000,
       gates_w[0].counts_raw)
-check("dt correct across timer wrap", close(gates_w[0].dt_s, 0.1), gates_w[0].dt_s)
+check("dt unaffected by the timer wrap -- it comes from the scan clock",
+      close(gates_w[0].dt_s, 0.1), gates_w[0].dt_s)
+check("the CORE_TIMER check also survives the wrap",
+      close(gates_w[0].dt_check_s, 0.1), gates_w[0].dt_check_s)
 check("no spurious flag on a clean wrap", gates_w[0].flags == (), gates_w[0].flags)
 
-print("\n[6] timing fault detection")
-# ticks imply 0.2 s while the scan rate implies 0.1 s -> dropped scans
+print("\n[6] dt comes from the scan clock; CORE_TIMER only checks it")
+# CORE_TIMER says 0.2 s while the scan clock says 0.1 s -> dropped scans. The
+# reported dt must stay with the scan clock, and the disagreement must be loud.
 bad_ticks = ramp(0, 80000, 101)
 gates_b, _ = ts.gates_from_scans(ramp(0, 100, 101), bad_ticks, 100, scan_rate_actual=1000.0)
 check("mismatch flagged", "TIMING_FAULT" in gates_b[0].flags, gates_b[0].flags)
-# within tolerance: 0.05 % off should not flag at the 0.1 % default
-ok_ticks = ramp(0, 40020, 101)
-gates_ok, _ = ts.gates_from_scans(ramp(0, 100, 101), ok_ticks, 100, scan_rate_actual=1000.0)
-check("small deviation not flagged", gates_ok[0].flags == (), gates_ok[0].flags)
-# a stalled timer is a fault, not a divide-by-zero
+check("but dt is still the scan clock's", close(gates_b[0].dt_s, 0.1), gates_b[0].dt_s)
+check("and the disagreeing value is kept for diagnosis",
+      close(gates_b[0].dt_check_s, 0.2), gates_b[0].dt_check_s)
+# the tolerance tightened from 1e-3 to 1e-4, so 0.05 % now flags
+gates_t, _ = ts.gates_from_scans(ramp(0, 100, 101), ramp(0, 40020, 101), 100,
+                                 scan_rate_actual=1000.0)
+check("0.05 % exceeds the 0.01 % tolerance", "TIMING_FAULT" in gates_t[0].flags,
+      gates_t[0].dt_check_s)
+gates_f, _ = ts.gates_from_scans(ramp(0, 100, 101), ramp(0, 40002, 101), 100,
+                                 scan_rate_actual=1000.0)
+check("0.005 % is within it", gates_f[0].flags == (), gates_f[0].flags)
+# a stalled CORE_TIMER is a loud check failure, never a divide-by-zero, because
+# nothing divides by it any more
 gates_z, _ = ts.gates_from_scans(ramp(0, 100, 101), [7] * 101, 100, scan_rate_actual=1000.0)
-check("zero dt flagged rather than raising", "TIMING_FAULT" in gates_z[0].flags,
-      gates_z[0].flags)
+check("a stalled CORE_TIMER flags rather than breaking the gate",
+      "TIMING_FAULT" in gates_z[0].flags, gates_z[0].flags)
+check("and the rate is still computable", close(gates_z[0].rate_measured, 1e5),
+      gates_z[0].rate_measured)
+# the scan rate is mandatory now, because the gate is derived from it
+for bad in (None, 0):
+    try:
+        ts.gates_from_scans(ramp(0, 100, 101), ramp(0, 40000, 101), 100,
+                            scan_rate_actual=bad)
+        check("scan_rate_actual=%r refused" % bad, False, "no exception")
+    except ts.StreamError:
+        check("scan_rate_actual=%r refused" % bad, True)
 try:
-    ts.gates_from_scans([1, 2], [1], 1)
+    ts.gates_from_scans([1, 2], [1], 1, scan_rate_actual=1000.0)
     check("mismatched array lengths rejected", False, "no exception")
 except ts.StreamError:
     check("mismatched array lengths rejected", True)
 try:
-    ts.gates_from_scans([1, 2], [1, 2], 0)
+    ts.gates_from_scans([1, 2], [1, 2], 0, scan_rate_actual=1000.0)
     check("zero scans_per_gate rejected", False, "no exception")
 except ValueError:
     check("zero scans_per_gate rejected", True)
+
+print("\n[6b] absolute anchors, because a difference cannot tell a wrap from a gap")
+counts_a = ramp(1000, 100, 201)
+ticks_a = ramp(5000, 40000, 201)
+gates_a, _ = ts.gates_from_scans(counts_a, ticks_a, 100, scan_rate_actual=1000.0)
+check("counter_abs is the closing scan's value",
+      gates_a[0].counter_abs == counts_a[100], gates_a[0].counter_abs)
+check("core_timer_abs likewise", gates_a[0].core_timer_abs == ticks_a[100],
+      gates_a[0].core_timer_abs)
+check("second gate closes one gate later",
+      gates_a[1].counter_abs == counts_a[200], gates_a[1].counter_abs)
+# contiguity is then checkable offline: this gate's count must equal the
+# difference of the two anchors
+check("anchors reconstruct the count",
+      ts.wrapped_delta(gates_a[0].counter_abs, gates_a[1].counter_abs)
+      == gates_a[1].counts_raw, gates_a[1].counts_raw)
+check("they survive a wrap as raw values",
+      ts.gates_from_scans(ramp(U32 - 50, 100, 101), ramp(0, 40000, 101), 100,
+                          scan_rate_actual=1000.0)[0][0].counter_abs < U32)
+check("and reach as_dict for logging", "counter_abs" in gates_a[0].as_dict())
+
+print("\n[6c] a stream never differences across its own restart")
+# the modulo is only valid if fewer than 2^32 counts elapsed between samples.
+# Inside a running 1 kHz stream the margin is ~4 million fold; across a
+# stop/start it is a silent lie, so start() drops any carried scans.
+b1 = build_buffer(ramp(0, 100, 100), ramp(0, 40000, 100))
+fake = FakeLJM(buffers=[(b1, 0, 0)] * 4, actual_rate=1000.0)
+sc = ts.StreamCounter(fake, handle=1, scan_rate_hz=1000.0, gate_s=0.1)
+sc.start()
+sc.read_gates()                                   # 100 scans now carried
+check("scans are carried within a session", len(sc._carry_counter) == 100,
+      len(sc._carry_counter))
+sc.stop()
+sc.start()
+check("but dropped on restart, so no gate spans the gap",
+      sc._carry_counter == [] and sc._carry_timer == [],
+      (len(sc._carry_counter), len(sc._carry_timer)))
 
 print("\n[7] scans_per_gate rounding")
 check("exact at 1 kHz", ts.scans_per_gate_for(0.1, 1000.0) == 100)
@@ -258,30 +318,6 @@ fake = FakeLJM(clock_conflict=True)
 sc = ts.StreamCounter(fake, handle=1, counter_dio=16)
 sc.configure_counter(verify=False)
 check("verify=False skips the read-back", "DIO16_EF_ENABLE" not in fake.reads, fake.reads)
-
-print("\n[13] switching channels tears the old counter down")
-b1 = build_buffer(ramp(0, 100, 100), ramp(0, 40000, 100))
-fake = FakeLJM(buffers=[(b1, 0, 0)] * 4, actual_rate=1000.0)
-sc = ts.StreamCounter(fake, handle=1, counter_dio=16, gate_s=0.1)
-sc.configure_counter()
-sc.configure_stream()
-sc.start()
-sc.read_gates()                       # accumulate some carry
-before = len(fake.writes)
-sc.switch_channel(17)
-after = fake.written_names()[before:]
-check("now on channel B's pin", sc.counter_dio == 17, sc.counter_dio)
-check("stream was stopped", fake.stopped >= 1, fake.stopped)
-check("outgoing counter explicitly disabled", ("DIO16_EF_ENABLE", 0) in fake.writes[before:],
-      fake.writes[before:])
-check("clock preamble re-run on the switch", "DIO_EF_CLOCK0_ENABLE" in after, after)
-check("incoming counter enabled", ("DIO17_EF_ENABLE", 1) in fake.writes[before:])
-check("outgoing disable precedes incoming enable",
-      after.index("DIO16_EF_ENABLE") < after.index("DIO17_EF_INDEX"), after)
-# a gate straddling the switch would mix detectors 16x apart in dead time
-check("carried scans discarded", sc._carry_counter == [], sc._carry_counter)
-check("gate numbering restarted", sc._next_gate_index == 0, sc._next_gate_index)
-check("stream restarted because it had been running", sc._running is True)
 
 print("\n[14] disabling one counter in isolation")
 fake = FakeLJM()

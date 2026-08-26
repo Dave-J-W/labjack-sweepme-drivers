@@ -84,9 +84,20 @@ check("bounds remain ordered when stages cross over",
 print("\n[3] the three selectable front ends")
 check("three are offered", ch.frontend_names() == ["ORTEC_590A", "ORTEC_9302", "SRS_SR400"],
       ch.frontend_names())
-check("only the 590A is datasheet-backed",
+# Communique 5 supplied the 9302's manual figures, so it is no longer a guess
+check("the 590A and the 9302 are datasheet-backed",
       [n for n in ch.frontend_names()
-       if ch.get_frontend(n)["provenance"] == "datasheet"] == ["ORTEC_590A"])
+       if ch.get_frontend(n)["provenance"] == "datasheet"]
+      == ["ORTEC_590A", "ORTEC_9302"], ch.frontend_names())
+check("only the SR400 is still provisional",
+      [n for n in ch.frontend_names()
+       if ch.get_frontend(n)["provenance"] == "provisional"] == ["SRS_SR400"])
+check("9302 pair resolution is the datasheet's typical 9 ns",
+      close(ch.get_frontend("ORTEC_9302")["own_tau_nom_s"], ns(9)))
+check("bounded by the datasheet's <10 ns",
+      close(ch.get_frontend("ORTEC_9302")["own_tau_max_s"], ns(10)))
+check("and its rate monitor is recorded for later use",
+      ch.get_frontend("ORTEC_9302")["rate_monitor_thresholds_hz"] == (1e3, 1e4, 1e5, 1e6))
 check("channel B defaults to the installed 590A",
       ch.resolve("B_R7154_590A", shaping_us=0.5)["frontend"] == "ORTEC_590A")
 check("channel A has no selectable front end",
@@ -98,22 +109,29 @@ except ch.ChannelError:
     check("unknown front end refused", True)
 
 print("\n[4] provisional parameters cannot be used by accident")
-for name in ("ORTEC_9302", "SRS_SR400"):
-    try:
-        ch.resolve("B_R7154_590A", frontend=name)
-        check("%s refused without opt-in" % name, False, "no exception")
-    except ch.ChannelError as exc:
-        check("%s refused without opt-in" % name, "provisional" in str(exc).lower())
-        check("%s explains why" % name, "datasheet" in str(exc))
+try:
+    ch.resolve("B_R7154_590A", frontend="SRS_SR400")
+    check("SR400 refused without opt-in", False, "no exception")
+except ch.ChannelError as exc:
+    check("SR400 refused without opt-in", "provisional" in str(exc).lower())
+    check("and explains why", "datasheet" in str(exc))
 
-spec = ch.resolve("B_R7154_590A", frontend="ORTEC_9302", allow_provisional=True)
-check("9302 resolves with opt-in", spec["frontend"] == "ORTEC_9302")
-check("and every gate is flagged", "PROVISIONAL_TAU" in spec["config_flags"],
-      spec["config_flags"])
+# the 9302's numbers came from its manual via Communique 5, so tau no longer
+# needs an opt-in -- only the SR400 does
+spec = ch.resolve("B_R7154_590A", frontend="ORTEC_9302")
+check("9302 resolves without an opt-in now", spec["frontend"] == "ORTEC_9302")
+check("and carries no provisional flag",
+      "PROVISIONAL_TAU" not in spec["config_flags"], spec["config_flags"])
 res = dt.correct(10000, 1.0, spec)
-check("the flag reaches the data", dt.PROVISIONAL_TAU in res.flags, res.flags)
+check("so no PROVISIONAL_TAU reaches the data", dt.PROVISIONAL_TAU not in res.flags,
+      res.flags)
+sr = ch.resolve("B_R7154_590A", frontend="SRS_SR400", allow_provisional=True,
+                presented_width_s=ns(100))
+check("the SR400 still flags every gate", "PROVISIONAL_TAU" in sr["config_flags"],
+      sr["config_flags"])
 check("the 590A carries no such flag",
       "PROVISIONAL_TAU" not in ch.resolve("B_R7154_590A", shaping_us=0.5)["config_flags"])
+
 
 print("\n[5] ORTEC 9302 -- two structural problems, independent of its numbers")
 fe = ch.get_frontend("ORTEC_9302")
@@ -123,7 +141,7 @@ check("fast-negative NIM cannot cross the threshold",
       any("NIM->TTL" in r for r in reasons), reasons)
 check("and a ~10 ns pulse is too narrow to count",
       any("stretcher" in r for r in reasons), reasons)
-spec = ch.resolve("B_R7154_590A", frontend="ORTEC_9302", allow_provisional=True)
+spec = ch.resolve("B_R7154_590A", frontend="ORTEC_9302")
 check("the spec says so", spec["t7_input_ok"] is False)
 check("and flags it", "FRONTEND_INCOMPATIBLE" in spec["config_flags"], spec["config_flags"])
 # with the 9302 raw, the T7 stage dominates -> type I, tau = 10 + rearm
@@ -135,7 +153,7 @@ check("tau_nom = 10 ns output + 37 ns re-arm", close(spec["tau_nom_s"], ns(47)),
 print("\n[6] a pulse stretcher fixes the width, and the model type with it")
 # a non-retriggerable one-shot at ~100 ns: type I by construction
 stretched = ch.resolve("B_R7154_590A", frontend="ORTEC_9302",
-                       allow_provisional=True, presented_width_s=ns(100))
+                       presented_width_s=ns(100))
 check("tau_nom = 100 + 37 = 137 ns", close(stretched["tau_nom_s"], ns(137)),
       stretched["tau_nom_s"])
 check("bounds are 125 to 150 ns",
@@ -150,19 +168,21 @@ check("width no longer a problem",
 check("but the NIM level still is",
       any("NIM->TTL" in r for r in stretched["t7_input_problems"]),
       stretched["t7_input_problems"])
-converted = ch.resolve("B_R7154_590A", frontend="ORTEC_9302", allow_provisional=True,
+converted = ch.resolve("B_R7154_590A", frontend="ORTEC_9302",
                        presented_width_s=ns(100), presented_amplitude_v=3.3)
 check("a converter as well clears both problems",
       converted["t7_input_ok"] and converted["t7_input_problems"] == [],
       converted["t7_input_problems"])
 check("and drops the incompatibility flag",
       "FRONTEND_INCOMPATIBLE" not in converted["config_flags"], converted["config_flags"])
-check("while the provisional flag stays",
-      "PROVISIONAL_TAU" in converted["config_flags"], converted["config_flags"])
+# with the width and level both fixed and the datasheet in hand, a fully
+# converted 9302 chain carries no caveats at all
+check("and with datasheet figures, no flags remain",
+      converted["config_flags"] == (), converted["config_flags"])
 check("5 V TTL is fine, 6 V is not",
-      ch.resolve("B_R7154_590A", frontend="ORTEC_9302", allow_provisional=True,
+      ch.resolve("B_R7154_590A", frontend="ORTEC_9302",
                  presented_width_s=ns(100), presented_amplitude_v=5.0)["t7_input_ok"]
-      and not ch.resolve("B_R7154_590A", frontend="ORTEC_9302", allow_provisional=True,
+      and not ch.resolve("B_R7154_590A", frontend="ORTEC_9302",
                          presented_width_s=ns(100),
                          presented_amplitude_v=6.0)["t7_input_ok"])
 # delta tau is the re-arm spread either way -- the stretcher does not improve it
@@ -195,8 +215,7 @@ check("the T7 becomes the limiting stage, wasting the instrument",
 
 print("\n[8] shaping applies only where there is a shaping control")
 try:
-    ch.resolve("B_R7154_590A", frontend="ORTEC_9302", allow_provisional=True,
-               shaping_us=0.5)
+    ch.resolve("B_R7154_590A", frontend="ORTEC_9302", shaping_us=0.5)
     check("shaping on the 9302 refused", False, "no exception")
 except ch.ChannelError as exc:
     check("shaping on the 9302 refused", "no shaping control" in str(exc))
@@ -216,8 +235,8 @@ except ch.ChannelError as exc:
     check("channel A rejects a width override", "compose_tau" in str(exc))
 
 print("\n[9] swapping the front end changes the usable rate, a lot")
-b590 = ch.resolve("B_R7154_590A", shaping_us=0.5)
-b9302 = ch.resolve("B_R7154_590A", frontend="ORTEC_9302", allow_provisional=True,
+b590 = dict(ch.resolve("B_R7154_590A", shaping_us=0.5), deadtime_model="type2")
+b9302 = ch.resolve("B_R7154_590A", frontend="ORTEC_9302",
                    presented_width_s=ns(100))
 check("590A: 1 %% at ~14 kcps", abs(ch.rate_ceiling(b590, 0.01) - 14286) < 2,
       ch.rate_ceiling(b590, 0.01))

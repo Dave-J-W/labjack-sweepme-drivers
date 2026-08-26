@@ -52,7 +52,18 @@ TAU_INCONSISTENT = "TAU_INCONSISTENT"      # type I, m*tau_max >= 1: unphysical
 AMBIGUOUS = "AMBIGUOUS"                    # type II past the turnover
 RATE_ABOVE_CAP = "RATE_ABOVE_CAP"          # above the channel's documented cap
 PROVISIONAL_TAU = "PROVISIONAL_TAU"        # front end not datasheet-confirmed
-SATURATED = "SATURATED"                    # sweep-level: m fell as drive rose
+NEAR_TURNOVER = "NEAR_TURNOVER"            # type II, correction-dominated regime
+RESPONSE_NOT_MODELLED = "RESPONSE_NOT_MODELLED"   # above the honest ceiling
+BLR_DEGRADED = "BLR_DEGRADED"              # shaped-pulse duty too high
+TAU_BAND_PAST_BREAKEVEN = "TAU_BAND_PAST_BREAKEVEN"   # tau too poorly known for
+                                           # correcting to beat not correcting
+SATURATED = "SATURATED"                    # branch check: m rose as flux fell
+
+# Soft warning between the hard AMBIGUOUS guard at 1/e and comfortable operation.
+# On channel B (tau_max 2.2 us) this lands at m >= 68 kcps, where Communique 4
+# section 3.2 already puts the systematic near 7 % -- so it reports the regime
+# honestly rather than crying wolf.
+NEAR_TURNOVER_FRACTION = 0.15
 
 # Flags travel as strings inside the driver, but reach a data file as a single
 # integer -- the brief specifies a bitfield, and a text column is awkward to plot
@@ -66,6 +77,10 @@ FLAG_BITS = {
     RATE_ABOVE_CAP: 1 << 4,
     PROVISIONAL_TAU: 1 << 5,
     SATURATED: 1 << 6,
+    NEAR_TURNOVER: 1 << 12,
+    RESPONSE_NOT_MODELLED: 1 << 13,
+    BLR_DEGRADED: 1 << 14,
+    TAU_BAND_PAST_BREAKEVEN: 1 << 16,
     # raised by the acquisition layer, carried through so one column covers both
     "TIMING_FAULT": 1 << 7,
     "LJM_DUMMY_SEEN": 1 << 8,
@@ -73,7 +88,7 @@ FLAG_BITS = {
     "FRONTEND_INCOMPATIBLE": 1 << 10,
     "FRONTEND_HAS_OWN_COUNTER": 1 << 11,
 }
-UNKNOWN_FLAG_BIT = 1 << 15
+UNKNOWN_FLAG_BIT = 1 << 31
 
 
 def flags_to_bits(flags):
@@ -201,6 +216,9 @@ def fano_factor(m, tau):
 
 # --- per-gate result --------------------------------------------------------
 
+NAN = float("nan")
+
+
 class Correction:
     """One gate's corrected result, carrying the raw inputs it came from.
 
@@ -212,18 +230,21 @@ class Correction:
 
     COLUMNS = (
         "counts_raw", "dt_s", "rate_measured", "tau_used_s", "correction_factor",
-        "rate_corrected", "sigma_stat", "sigma_sys", "flags",
+        "rate_corrected", "sigma_stat", "sigma_sys", "m_tau_max", "loss_expected",
+        "counter_abs", "core_timer_abs", "flags",
     )
     UNITS = {
         "counts_raw": "", "dt_s": "s", "rate_measured": "1/s", "tau_used_s": "s",
         "correction_factor": "", "rate_corrected": "1/s", "sigma_stat": "1/s",
-        "sigma_sys": "1/s", "flags": "",
+        "sigma_sys": "1/s", "m_tau_max": "", "loss_expected": "",
+        "counter_abs": "", "core_timer_abs": "", "flags": "",
     }
 
     __slots__ = COLUMNS + ("ok", "loss", "model")
 
     def __init__(self, counts_raw, dt_s, rate_measured, tau_used_s,
                  correction_factor, rate_corrected, sigma_stat, sigma_sys,
+                 m_tau_max, loss_expected, counter_abs, core_timer_abs,
                  flags, ok, loss, model):
         self.counts_raw = counts_raw
         self.dt_s = dt_s
@@ -233,6 +254,20 @@ class Correction:
         self.rate_corrected = rate_corrected
         self.sigma_stat = sigma_stat
         self.sigma_sys = sigma_sys
+        # distance to the paralyzable cliff, as a plain number: 1/e is the
+        # turnover. Recorded for every channel so a reader need not know which
+        # model was in force to see how hard the correction was working.
+        self.m_tau_max = m_tau_max
+        # The fraction by which the RAW measured rate is expected to be low, from
+        # m and tau_nom. Advisory, and reported whether or not the correction was
+        # applied. It is the vehicle for reporting a known one-sided bias when the
+        # correction is withheld: unlike the correction, it cannot blow up.
+        self.loss_expected = loss_expected
+        # absolute cumulative values at the gate's closing scan, carried through
+        # from the acquisition layer. Differences alone cannot distinguish a
+        # 32-bit wrap from a gap in the stream; these can, offline.
+        self.counter_abs = counter_abs
+        self.core_timer_abs = core_timer_abs
         self.flags = flags
         self.ok = ok
         self.loss = loss
@@ -258,15 +293,15 @@ class Correction:
                    self.sigma_sys, self.sigma_stat, "|".join(self.flags) or "-"))
 
 
-NAN = float("nan")
-
-
-def _refused(counts_raw, dt_s, m, tau, flags, loss, model):
+def _refused(counts_raw, dt_s, m, tau, flags, loss, model, m_tau_max,
+             loss_expected=NAN, counter_abs=NAN, core_timer_abs=NAN):
     return Correction(counts_raw, dt_s, m, tau, NAN, NAN, NAN, NAN,
+                      m_tau_max, loss_expected, counter_abs, core_timer_abs,
                       tuple(flags), False, loss, model)
 
 
-def correct(counts_raw, dt_s, spec, extra_flags=()):
+def correct(counts_raw, dt_s, spec, extra_flags=(), counter_abs=NAN,
+            core_timer_abs=NAN):
     """Correct one gate.
 
     spec is a resolved channel dict from channels.resolve(): it supplies
@@ -291,9 +326,21 @@ def correct(counts_raw, dt_s, spec, extra_flags=()):
     m = counts_raw / dt_s
     flags = list(spec.get("config_flags", ())) + list(extra_flags)
 
+    # How close this gate sits to the paralyzable cliff, recorded as a number for
+    # every channel: 1/e is the turnover. A reader then need not know which model
+    # was in force to see how hard the correction was working.
+    m_tau_max = m * tau_hi
+
+    # First-order expected shortfall of the raw rate: n*tau, less the pile-up
+    # gain that partly masks it. Computed even when the model is "none", because
+    # that is exactly when it is the only thing telling you the raw rate is low.
+    gain_coeff = spec.get("pileup_gain_coeff") or 0.0
+    loss_expected = m * tau * (1.0 - gain_coeff) if tau > 0 else 0.0
+
     if model == "none" or tau <= 0:
         stat = m / math.sqrt(counts_raw) if counts_raw > 0 else NAN
-        return Correction(int(counts_raw), dt_s, m, 0.0, 1.0, m, stat, 0.0,
+        return Correction(int(counts_raw), dt_s, m, tau, 1.0, m, stat, 0.0,
+                          m_tau_max, loss_expected, counter_abs, core_timer_abs,
                           tuple(flags), True, 0.0, "none")
 
     # --- refuse before inverting, where the inversion is not trustworthy ---
@@ -301,13 +348,15 @@ def correct(counts_raw, dt_s, spec, extra_flags=()):
     if model == "type1" and m * tau_hi >= 1.0:
         # not merely inaccurate: tau or the wiring is wrong
         flags.append(TAU_INCONSISTENT)
-        return _refused(int(counts_raw), dt_s, m, tau, flags, NAN, model)
+        return _refused(int(counts_raw), dt_s, m, tau, flags, NAN, model, m_tau_max,
+                        loss_expected, counter_abs, core_timer_abs)
 
     if model == "type2" and m * tau_hi >= INV_E:
         # past the turnover m is double-valued, and the driver would otherwise
         # report the lower true rate while the light was getting brighter
         flags.append(AMBIGUOUS)
-        return _refused(int(counts_raw), dt_s, m, tau, flags, NAN, model)
+        return _refused(int(counts_raw), dt_s, m, tau, flags, NAN, model, m_tau_max,
+                        loss_expected, counter_abs, core_timer_abs)
 
     # --- invert ---
 
@@ -332,55 +381,38 @@ def correct(counts_raw, dt_s, spec, extra_flags=()):
     if cap and n > cap:
         flags.append(RATE_ABOVE_CAP)
 
+    # Soft warning, armed only for a model that actually turns over. Type I is
+    # monotonic and bounded by 1/tau, so arming it there would be pure
+    # false-positive generation -- which is the mistake this replaced.
+    if model == "type2" and m_tau_max >= NEAR_TURNOVER_FRACTION:
+        flags.append(NEAR_TURNOVER)
+
+    # Systematics the dead-time model cannot represent at all. On the 590A chain
+    # there is a pile-up *gain* term -- sub-threshold photoelectrons summing over
+    # the LLD -- of opposite sign to the loss and the same order in n*tau. It is
+    # not a small correction to a correction: it means the functional form is
+    # wrong, so no single tau is right at two rates, and a nominal-tau correction
+    # over-corrects. Reporting only the tau band here would claim an accuracy the
+    # chain does not have, so the term goes into sigma_sys in quadrature.
+    if gain_coeff:
+        gain_abs = gain_coeff * m * tau * n
+        sigma_sys = math.hypot(sigma_sys, gain_abs)
+
+    # Above the honest ceiling the correction removes only about a third of the
+    # error, so say so per gate rather than in a document nobody re-reads.
+    recommended = spec.get("recommended_max_rate_cps")
+    if recommended and n > recommended:
+        flags.append(RESPONSE_NOT_MODELLED)
+
+    # Baseline-restorer duty: past ~0.3 the shaped pulses leave too little
+    # baseline between them, the effective threshold moves with rate, and the
+    # detection efficiency itself becomes rate-dependent. Not correctable.
+    footprint = spec.get("shaped_footprint_s")
+    # >= not >, because 100 kcps lands on exactly 0.30 duty and Communique 6
+    # already calls that "losing control"
+    if footprint and n * footprint >= (spec.get("blr_duty_warn") or 0.30):
+        flags.append(BLR_DEGRADED)
+
     return Correction(int(counts_raw), dt_s, m, tau, correction_factor, n,
-                      sigma_stat, sigma_sys, tuple(flags), True, loss, model)
-
-
-# --- sweep-level guard ------------------------------------------------------
-
-def check_monotonic(drive_values, measured_rates, tolerance=0.0):
-    """Find points where the measured rate fell as the drive rose.
-
-    On a paralyzable channel this is the failure most likely to produce
-    plausible-looking but wrong data: past the turnover the measured rate
-    decreases with increasing light, and every individual gate looks fine.
-    Per-gate guards cannot see it, because it is only visible across a sweep.
-
-    drive_values is whatever is being increased -- excitation power, lamp
-    current, inverse attenuation. Returns the indices where the rate dropped by
-    more than tolerance (a fraction) relative to the previous point.
-    """
-    if len(drive_values) != len(measured_rates):
-        msg = ("drive and rate series differ in length: %d vs %d"
-               % (len(drive_values), len(measured_rates)))
-        raise DeadTimeError(msg)
-
-    order = sorted(range(len(drive_values)), key=lambda i: drive_values[i])
-    offenders = []
-    for prev, cur in zip(order, order[1:]):
-        r_prev, r_cur = measured_rates[prev], measured_rates[cur]
-        if r_prev <= 0:
-            continue
-        if (r_prev - r_cur) / r_prev > tolerance:
-            offenders.append(cur)
-    return offenders
-
-
-def flag_saturation(corrections, drive_values, tolerance=0.0):
-    """Append SATURATED to every gate at or beyond a non-monotonic point.
-
-    Beyond the first drop the whole tail is suspect, not just the one point:
-    if the sweep has gone past the turnover it stays past it.
-    """
-    rates = [c.rate_measured for c in corrections]
-    offenders = check_monotonic(drive_values, rates, tolerance)
-    if not offenders:
-        return []
-    order = sorted(range(len(drive_values)), key=lambda i: drive_values[i])
-    first = min(order.index(i) for i in offenders)
-    affected = order[first:]
-    for i in affected:
-        c = corrections[i]
-        if SATURATED not in c.flags:
-            c.flags = tuple(list(c.flags) + [SATURATED])
-    return sorted(affected)
+                      sigma_stat, sigma_sys, m_tau_max, loss_expected,
+                      counter_abs, core_timer_abs, tuple(flags), True, loss, model)

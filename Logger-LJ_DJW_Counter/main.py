@@ -84,7 +84,18 @@ loopback = load_source(driver_name + ".loopback_selftest",
 # to duplicate the per-channel defaults.
 FROM_CHANNEL = "as configured"
 
-SHAPING_OPTIONS = ["0.5", "1.5", "3.0"]
+# No usable default. Communique 5 section 3: tau_B is about 2.2x the shaping
+# time, so a shaping value that is silently wrong scales every corrected rate on
+# channel B by up to 3x, and nothing in the data looks wrong. A parameter that
+# blocks acquisition cannot be silently wrong; one defaulting to 0.5 can.
+SHAPING_UNSET = "-- set to match the 590A --"
+SHAPING_OPTIONS = [SHAPING_UNSET, "0.5", "1.5", "3.0"]
+
+# Gates beyond about a second are not supported: LJM's host-side buffering
+# becomes the limit and it has not been characterised here. Communique 5 section 3
+# prefers averaging many short gates anyway -- same statistics, and the variance
+# across gates can then be compared against the Fano factor (1 - m*tau)^2.
+MAX_GATE_S = 1.0
 
 # PWM Out is only available on these T7 pins. FIO0 is on the screw terminals, so
 # it is the easiest jumper to the DB15 counter pins.
@@ -116,7 +127,7 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
 
     # Callable from the SweepMe! GUI. Offline maintenance only -- it needs a
     # DIO_EF clock, which blocks one of the counters.
-    actions = ["run_loopback_selftest"]
+    actions = ["run_loopback_selftest", "verify_deadtime_branch"]
 
     def __init__(self):
         super().__init__()
@@ -180,6 +191,13 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         if self.gate_s <= 0:
             msg = "Gate time must be positive"
             raise ValueError(msg)
+        if self.gate_s > MAX_GATE_S:
+            msg = (f"Gate time {self.gate_s} s exceeds the {MAX_GATE_S} s limit. Long "
+                   "gates put LJM's host-side buffering in the way, which is not "
+                   "characterised here. For a long integration, average many short "
+                   "gates instead -- the statistics are the same, and the spread "
+                   "across gates can then be checked against the Fano factor.")
+            raise ValueError(msg)
         if self.scan_rate_hz <= 0:
             msg = "Scan rate must be positive"
             raise ValueError(msg)
@@ -198,8 +216,8 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         # Shaping only applies to a front end that has a shaping control, and
         # channels.resolve() rejects it otherwise, so only pass it on when the
         # selected front end actually wants it.
-        shaping_us = float(parameter["590A shaping in us"])
-        self.shaping_us = shaping_us
+        shaping_choice = parameter["590A shaping in us"]
+        self.shaping_us = None if shaping_choice == SHAPING_UNSET else float(shaping_choice)
 
         self.selftest_pwm_dio = int(parameter["Self-test PWM pin"].replace("FIO", ""))
         self.selftest_scope = SCOPE_OPTIONS[parameter["Self-test scope"]]
@@ -230,6 +248,12 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         wants_shaping = bool(
             fe_name and channels.get_frontend(fe_name)["shaping_scalable"]
         )
+        if wants_shaping and self.shaping_us is None:
+            msg = ("Set '590A shaping in us' to match the amplifier's front-panel "
+                   "switch. tau is about 2.2x the shaping time, so a wrong value "
+                   "scales every corrected rate on this channel and nothing in the "
+                   "data would look wrong. There is deliberately no default.")
+            raise ValueError(msg)
         spec = channels.resolve(
             name,
             shaping_us=self.shaping_us if wants_shaping else None,
@@ -343,6 +367,8 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
 
         correction = deadtime.correct(
             gate.counts_raw, gate.dt_s, self.channel_spec, extra_flags=extra_flags,
+            # absolute anchors, so a wrap or a gap stays diagnosable offline
+            counter_abs=gate.counter_abs, core_timer_abs=gate.core_timer_abs,
         )
         self.last_correction = correction
         self.last_stats = stats
@@ -357,7 +383,104 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         """
         return list(self.results)
 
-    # -- driver action --
+    # -- driver actions --
+
+    def verify_deadtime_branch(self):
+        """Positively determine which side of the paralyzable turnover you are on.
+
+        A paralyzable dead time makes the measured rate rise, peak at 1/(e*tau),
+        then *fall*. Past the peak one measured rate maps to two true rates, and
+        the driver would report the lower one while the light got brighter. No
+        amount of staring at the count stream resolves that: on the principal
+        branch dm/dn > 0 and past the turnover dm/dn < 0, so the only thing that
+        settles it is a known perturbation.
+
+        This is the positive test. Run it at setup and at the brightest point of
+        a planned sweep. It is manual because it needs something actuated that the
+        driver does not own -- an attenuator, a slit, the HV, a shutter.
+
+        Two gates and one attenuator move:
+
+            1. it measures m
+            2. you reduce the flux by a known factor and confirm
+            3. it measures m again and reports which branch you are on
+
+        Inference from the count stream alone was considered and rejected --
+        see docs/CLAUDE_CODE_MONOTONICITY.md. A decrease-versus-previous-gate
+        test fires on noise about half the time for a stationary source, and on
+        the falling edge of every emission peak.
+        """
+        if self.stream is None:
+            msg = ("Configure a measurement first: this action reuses the running "
+                   "stream so both gates are taken under identical settings.")
+            raise RuntimeError(msg)
+
+        spec = self.channel_spec
+        if spec["deadtime_model"] != "type2":
+            return (f"Channel {spec['name']} is {spec['deadtime_model']}, which is "
+                    "monotonic and bounded by 1/tau -- it has no turnover, so there is "
+                    "no branch to verify. Nothing done.")
+
+        first = self._measure_one_gate()
+        prompted = self._prompt(
+            "Dead-time branch check, step 1 of 2.\n\n"
+            f"Measured rate now: {first.rate_measured:.0f} cps "
+            f"(m*tau_max = {first.m_tau_max:.3f}; the turnover is at "
+            f"{deadtime.INV_E:.3f}).\n\n"
+            "Now REDUCE the flux by a known factor -- attenuator, slit, HV or "
+            "shutter -- then continue.\n\n"
+            "If the measured rate goes UP when you reduce the flux, this channel is "
+            "past the turnover and every corrected rate from it is wrong."
+        )
+        if not prompted:
+            msg = ("This action needs the SweepMe! interface to pause while you move "
+                   "the attenuator. From a script, take the two gates yourself and "
+                   "call branch_verdict(first, second): measure(), read "
+                   "last_correction, reduce the flux, measure() again.")
+            raise RuntimeError(msg)
+
+        second = self._measure_one_gate()
+        return self.branch_verdict(first, second)
+
+    def _prompt(self, msg):
+        """Block until the user acknowledges. False if there is no interface.
+
+        The pause *is* the mechanism here -- it is when the attenuator gets moved
+        -- so unlike _notify() there is no useful fallback to stdout, and the
+        caller has to be told it did not happen.
+        """
+        try:
+            self.message_box(msg, blocking=True)
+        except Exception:  # noqa: BLE001 - no UI, or a headless pysweepme script
+            return False
+        return True
+
+    @staticmethod
+    def branch_verdict(first, second, insensitive_fraction=0.02):
+        """Read the branch off two gates taken either side of a flux reduction."""
+        m1, m2 = first.rate_measured, second.rate_measured
+        if m1 <= 0:
+            return "No counts in the first gate; nothing to conclude."
+        change = (m2 - m1) / m1
+
+        if change > insensitive_fraction:
+            return (f"SATURATED: rate rose {change * 100:+.1f} % when the flux was "
+                    f"reduced ({m1:.0f} -> {m2:.0f} cps). This channel is past the "
+                    "paralyzable turnover, so measured rate is double-valued and every "
+                    "corrected rate is wrong. Attenuate until it falls with the flux.")
+        if abs(change) <= insensitive_fraction:
+            return (f"NEAR TURNOVER: rate barely moved ({change * 100:+.1f} %, "
+                    f"{m1:.0f} -> {m2:.0f} cps) despite a real flux reduction. That is "
+                    "the flat top of the response -- close enough to the turnover that "
+                    "the correction is unreliable. Back off.")
+        return (f"Principal branch confirmed: rate fell {-change * 100:.1f} % with the "
+                f"flux ({m1:.0f} -> {m2:.0f} cps). Corrected rates are meaningful, "
+                "subject to the reported sigma_sys.")
+
+    def _measure_one_gate(self):
+        """One fresh gate, corrected, without touching self.results."""
+        self.measure()
+        return self.last_correction
 
     def run_loopback_selftest(self):
         """Jumper the T7's own PWM into the counter and validate the chain.

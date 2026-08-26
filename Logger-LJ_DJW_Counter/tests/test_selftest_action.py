@@ -154,7 +154,8 @@ def main():
 
     print("\n[1] the action is declared, and its GUI options exist")
     check("declared as a SweepMe! action",
-          mod.Device.actions == ["run_loopback_selftest"], mod.Device.actions)
+          mod.Device.actions == ["run_loopback_selftest", "verify_deadtime_branch"],
+          mod.Device.actions)
     check("the method exists", callable(mod.Device.run_loopback_selftest))
     gui = mod.Device().set_GUIparameter()
     for field in ("Self-test PWM pin", "Self-test scope", "Self-test cable"):

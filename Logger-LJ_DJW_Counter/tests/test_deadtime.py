@@ -35,7 +35,12 @@ def close(a, b, rel=1e-9):
 
 
 A = ch.resolve("A_H8259")
-B = ch.resolve("B_R7154_590A", shaping_us=0.5)
+# As shipped, channel B defaults to deadtime_model="none": its tau band is 127 %
+# of nominal, well past the 50 % break-even, so correcting is worse than
+# reporting the raw rate (Communique 6). B_CORR is what an explicit GUI override
+# to "type2" produces, and it is what the type-II arithmetic below is tested on.
+B_RAW = ch.resolve("B_R7154_590A", shaping_us=0.5)
+B = dict(B_RAW, deadtime_model="type2")
 
 print("[1] the paralyzable inversion round-trips its own forward model")
 worst = 0.0
@@ -153,11 +158,15 @@ lin_rel = n * ch.delta_tau(B) * 100          # the relative linear form, n*dtau
 check("B: linear form would say 7.0 %%", abs(lin_rel - 7.0) < 0.01, lin_rel)
 check("B: exact band is ~9.4 %%, larger", 9.0 < rel < 9.8, rel)
 check("B: exact band exceeds the tabulated linear value", rel > lin_rel, (rel, lin_rel))
-# at B's actual ceiling the two nearly agree, which is why the ceiling stands
-m14 = dt.m_type2(14286, B["tau_nom_s"])
-res14 = dt.correct(round(m14 * 1.0), 1.0, B)
+# Communique 4's 14 kcps "1 % ceiling" no longer buys 1 %, because Communique 6
+# added the pile-up gain term that assumed away. That is the whole point of the
+# revision: the honest ceiling is ~9.1 kcps, set from the uncorrected loss.
+res14 = dt.correct(round(dt.m_type2(14286, B["tau_nom_s"]) * 1.0), 1.0, B)
 rel14 = res14.sigma_sys / res14.rate_corrected * 100
-check("B: at the 14 kcps ceiling the band is ~1 %%", 0.95 < rel14 < 1.05, rel14)
+check("B: 14 kcps now exceeds 1 %, superseding Communique 4", rel14 > 1.0, rel14)
+res9 = dt.correct(round(dt.m_type2(9100, B["tau_nom_s"]) * 1.0), 1.0, B)
+rel9 = res9.sigma_sys / res9.rate_corrected * 100
+check("B: the revised 9.1 kcps ceiling sits under 1 %", rel9 < 1.0, rel9)
 
 print("\n[7] sigma_stat uses the raw counts")
 res = dt.correct(10000, 0.1, A)
@@ -231,14 +240,15 @@ check("zero tau behaves the same",
 
 print("\n[12] the nine documented columns")
 res = dt.correct(10000, 0.1, A)
-check("nine columns", len(dt.Correction.COLUMNS) == 9, len(dt.Correction.COLUMNS))
+check("thirteen columns", len(dt.Correction.COLUMNS) == 13, len(dt.Correction.COLUMNS))
 check("named as the brief specifies",
       dt.Correction.COLUMNS == ("counts_raw", "dt_s", "rate_measured", "tau_used_s",
                                 "correction_factor", "rate_corrected", "sigma_stat",
-                                "sigma_sys", "flags"), dt.Correction.COLUMNS)
+                                "sigma_sys", "m_tau_max", "loss_expected", "counter_abs",
+                                "core_timer_abs", "flags"), dt.Correction.COLUMNS)
 check("every column has a unit", all(c in dt.Correction.UNITS for c in dt.Correction.COLUMNS))
 row = res.as_row()
-check("as_row gives nine values", len(row) == 9, len(row))
+check("as_row gives thirteen values", len(row) == 13, len(row))
 check("flags render as a single cell", isinstance(row[-1], str), type(row[-1]))
 check("counts_raw is an int", isinstance(res.counts_raw, int), type(res.counts_raw))
 check("tau_used is recorded", res.tau_used_s == A["tau_nom_s"], res.tau_used_s)
@@ -264,45 +274,137 @@ try:
 except dt.DeadTimeError:
     check("rejects an unknown model", True)
 
+print("\n[13b] m_tau_max: the distance to the cliff, as a number")
+res = dt.correct(round(dt.m_type2(1e4, B["tau_nom_s"]) * 1.0), 1.0, B)
+check("m_tau_max = m * tau_max",
+      close(res.m_tau_max, res.rate_measured * B["tau_max_s"]), res.m_tau_max)
+check("1/e is the turnover it is measured against",
+      abs(dt.INV_E - 0.3679) < 1e-4, dt.INV_E)
+# recorded for type I too, so a reader need not know which model was in force
+res_a = dt.correct(10000, 0.1, A)
+check("recorded on a type I channel as well", res_a.m_tau_max > 0, res_a.m_tau_max)
+check("and it is tiny there", res_a.m_tau_max < 0.01, res_a.m_tau_max)
+check("survives a refusal", math.isnan(
+    dt.correct(round(dt.turnover(B["tau_max_s"]) * 1.05), 1.0, B).rate_corrected)
+    and dt.correct(round(dt.turnover(B["tau_max_s"]) * 1.05), 1.0, B).m_tau_max > dt.INV_E)
+
+print("\n[13c] NEAR_TURNOVER warns before the hard guard, type II only")
+# the soft threshold lands at 68 kcps on channel B (tau_max 2.2 us)
+check("threshold is 0.15", dt.NEAR_TURNOVER_FRACTION == 0.15)
+soft_m = dt.NEAR_TURNOVER_FRACTION / B["tau_max_s"]
+check("which is ~68 kcps on channel B", abs(soft_m - 68182) < 10, soft_m)
+hot = dt.correct(round(soft_m * 1.05), 1.0, B)
+check("fires above it", dt.NEAR_TURNOVER in hot.flags, hot.flags)
+check("and still reports a rate", hot.ok and hot.rate_corrected > 0, hot.rate_corrected)
+cool = dt.correct(round(soft_m * 0.9), 1.0, B)
+check("quiet below it", dt.NEAR_TURNOVER not in cool.flags, cool.flags)
+# type I is monotonic and bounded by 1/tau, so arming it there is pure
+# false-positive generation -- the mistake this replaced
+# m = 2 Mcps, so m*tau_max = 0.16, past the soft threshold. On a type I channel
+# that is merely a lossy gate, not an approach to anything.
+busy = dt.correct(200000, 0.1, A)
+check("m*tau_max is above 0.15 here", busy.m_tau_max > 0.15, busy.m_tau_max)
+check("never fires on a type I channel", dt.NEAR_TURNOVER not in busy.flags, busy.flags)
+check("and the gate is still reported", busy.ok, busy.flags)
+check("it has its own flag bit", dt.FLAG_BITS[dt.NEAR_TURNOVER] not in
+      [v for k, v in dt.FLAG_BITS.items() if k != dt.NEAR_TURNOVER])
+
+print("\n[13d] the rejected sweep-level guard is gone, not merely unwired")
+# docs/CLAUDE_CODE_MONOTONICITY.md: it fires on noise about half the time for a
+# stationary source, and on the falling edge of every emission peak
+for name in ("check_monotonic", "flag_saturation"):
+    check("%s removed" % name, not hasattr(dt, name))
+check("but SATURATED survives for the branch-check action",
+      dt.SATURATED in dt.FLAG_BITS)
+
+print("\n[13e] the 590A's unmodelled response, per Communique 6")
+# The dead-time model is the wrong functional form for this chain: a pile-up
+# GAIN term of opposite sign, and a rate-dependent threshold once the baseline
+# restorer runs short of baseline. Correction removes ~31 % of the error, so
+# sigma_sys must carry the extra term or it claims accuracy that is not there.
+# (1 - eps)^2 * p_sum, not (1 - eps^2) * p_sum: the extra count needs neither
+# pulse to clear the LLD alone. An earlier draft quoted 0.255, ~5x too high.
+check("the 590A declares a pile-up gain coefficient",
+      abs(B["pileup_gain_coeff"] - 0.15) < 1e-9, B.get("pileup_gain_coeff"))
+check("with the bracket recorded, since eps is unknown",
+      B["pileup_gain_coeff_range"] == (0.03, 0.30), B.get("pileup_gain_coeff_range"))
+check("channel A declares none -- no us-scale shaping to pile up in",
+      "pileup_gain_coeff" not in A)
+# residuals from Communique 6 section 3
+for n, doc in ((1e3, 0.08), (3e3, 0.23), (1e4, 0.75)):
+    res = dt.correct(round(dt.m_type2(n, B["tau_nom_s"]) * 1.0), 1.0, B)
+    rel = res.sigma_sys / res.rate_corrected * 100
+    check("B n=%.0e: sigma_sys ~%.2f %% as documented" % (n, doc),
+          abs(rel - doc) < 0.05, rel)
+# and it must exceed the tau-only band, or the extra term did nothing
+tau_only = dict(B)
+tau_only.pop("pileup_gain_coeff")
+hot = dt.correct(round(dt.m_type2(3e4, B["tau_nom_s"]) * 1.0), 1.0, B)
+tau_only_res = dt.correct(round(dt.m_type2(3e4, B["tau_nom_s"]) * 1.0), 1.0, tau_only)
+check("the gain term enlarges sigma_sys", hot.sigma_sys > tau_only_res.sigma_sys,
+      (hot.sigma_sys, tau_only_res.sigma_sys))
+
+print("\n[13f] channel B's honest ceiling is the uncorrected loss")
+# n*tau <= 0.01 -> ~9.1 kcps. Set from the raw loss, not the corrected residual,
+# because the correction only removes about a third of it.
+# where the UNCORRECTED rate is 1 % low; the uncorrected figure is the one that
+# matters here, because correcting with this tau band is worse than not
+check("recommended cap is ~10.8 kcps",
+      abs(B["recommended_max_rate_cps"] - 10800) < 100, B["recommended_max_rate_cps"])
+quiet = dt.correct(round(dt.m_type2(5e3, B["tau_nom_s"]) * 1.0), 1.0, B)
+# the band flag is factual either way -- it says tau is known too poorly for
+# correcting to beat not correcting, and whether it was then applied is visible
+# from correction_factor. So only the rate-dependent flags should be absent.
+check("below it, no rate-dependent flag fires",
+      dt.RESPONSE_NOT_MODELLED not in quiet.flags and
+      dt.BLR_DEGRADED not in quiet.flags and
+      dt.NEAR_TURNOVER not in quiet.flags, quiet.flags)
+# ... on the explicitly-corrected spec. As shipped the channel carries
+# TAU_BAND_PAST_BREAKEVEN at every rate, which is the point.
+raw_quiet = dt.correct(round(dt.m_type2(5e3, B["tau_nom_s"]) * 1.0), 1.0, B_RAW)
+check("as shipped it is flagged withheld even when quiet",
+      dt.TAU_BAND_PAST_BREAKEVEN in raw_quiet.flags, raw_quiet.flags)
+loud = dt.correct(round(dt.m_type2(2e4, B["tau_nom_s"]) * 1.0), 1.0, B)
+check("above it, RESPONSE_NOT_MODELLED", dt.RESPONSE_NOT_MODELLED in loud.flags,
+      loud.flags)
+check("and a rate is still reported", loud.ok and loud.rate_corrected > 0)
+# channel A's correction removes ~90 %, so it carries no such flag at any rate
+busy_a = dt.correct(round(dt.m_type1(9e5, A["tau_nom_s"]) * 0.1), 0.1, A)
+check("channel A never claims an unmodelled response",
+      dt.RESPONSE_NOT_MODELLED not in busy_a.flags, busy_a.flags)
+
+print("\n[13g] baseline-restorer duty")
+# the shaped pulse occupies ~6 shaping constants, so duty = n * 3 us. Past ~0.3
+# the effective threshold moves with rate and efficiency is no longer constant.
+check("footprint is 3 us", abs(B["shaped_footprint_s"] - 3e-6) < 1e-12)
+check("duty reaches 1.0 at ~333 kcps",
+      abs(1.0 / B["shaped_footprint_s"] - 3.333e5) < 1e3, 1.0 / B["shaped_footprint_s"])
+# which is where the paralyzable turnover also lands -- both are the pulse
+# filling the whole trace
+check("and that coincides with the turnover at tau_nom",
+      abs(1.0 / B["shaped_footprint_s"] - dt.turnover(B["tau_nom_s"])) < 2e3,
+      (1.0 / B["shaped_footprint_s"], dt.turnover(B["tau_nom_s"])))
+# 100 kcps lands on duty 0.3000 exactly, so test off the boundary rather than
+# on a float comparison: 120 kcps is duty 0.36
+res = dt.correct(round(dt.m_type2(1.2e5, B["tau_nom_s"]) * 1.0), 1.0, B)
+check("36 % duty flags BLR_DEGRADED", dt.BLR_DEGRADED in res.flags, res.flags)
+res = dt.correct(round(dt.m_type2(3e4, B["tau_nom_s"]) * 1.0), 1.0, B)
+check("9 % duty does not", dt.BLR_DEGRADED not in res.flags, res.flags)
+
+print("\n[13h] tau cannot go below the SCA output width")
+# two SCA triggers closer than 500 ns merge into one rising edge, whatever the
+# shaping switch is set to
+floored = ch.tau_for_shaping(0.5)
+check("at 0.5 us shaping tau_min is already above the floor",
+      floored["tau_min_s"] > 500e-9, floored["tau_min_s"])
+check("the floor is recorded", ch.FRONTENDS["ORTEC_590A"]["tau_floor_s"] == 500e-9)
+
 print("\n[14] config flags propagate to every gate")
 prov = dict(A, config_flags=("PROVISIONAL_TAU",))
 res = dt.correct(10000, 0.1, prov)
 check("PROVISIONAL_TAU reaches the gate", dt.PROVISIONAL_TAU in res.flags, res.flags)
 res = dt.correct(10000, 0.1, A, extra_flags=("TIMING_FAULT",))
 check("stream-level flags merge in", "TIMING_FAULT" in res.flags, res.flags)
-
-print("\n[15] sweep-level saturation, which no single gate can see")
-# a paralyzable channel past the turnover: rate falls as the light rises, and
-# every individual gate looks perfectly healthy
-drive = [1.0, 2.0, 3.0, 4.0, 5.0]
-rising = [1e3, 2e3, 3e3, 4e3, 5e3]
-check("a monotonic sweep is clean", dt.check_monotonic(drive, rising) == [],
-      dt.check_monotonic(drive, rising))
-turning = [1e3, 2e3, 3e3, 2.5e3, 1.8e3]
-check("the turnover is located", dt.check_monotonic(drive, turning) == [3, 4],
-      dt.check_monotonic(drive, turning))
-check("tolerance absorbs noise",
-      dt.check_monotonic(drive, [1e3, 2e3, 3e3, 2.99e3, 3.1e3], tolerance=0.02) == [],
-      dt.check_monotonic(drive, [1e3, 2e3, 3e3, 2.99e3, 3.1e3], tolerance=0.02))
-# out-of-order drive values must be sorted first, not taken as given
-check("sorts by drive before comparing",
-      dt.check_monotonic([3.0, 1.0, 2.0], [3e3, 1e3, 2e3]) == [],
-      dt.check_monotonic([3.0, 1.0, 2.0], [3e3, 1e3, 2e3]))
-try:
-    dt.check_monotonic([1.0, 2.0], [1e3])
-    check("mismatched series refused", False, "no exception")
-except dt.DeadTimeError:
-    check("mismatched series refused", True)
-
-corrections = [dt.correct(round(r * 1.0), 1.0, B) for r in turning]
-affected = dt.flag_saturation(corrections, drive)
-check("everything from the first drop is flagged", affected == [3, 4], affected)
-check("SATURATED lands on the tail", dt.SATURATED in corrections[3].flags,
-      corrections[3].flags)
-check("and not on the healthy head", dt.SATURATED not in corrections[1].flags,
-      corrections[1].flags)
-clean = [dt.correct(round(r * 1.0), 1.0, B) for r in rising]
-check("a clean sweep flags nothing", dt.flag_saturation(clean, drive) == [])
 
 print("\n" + ("%d FAILED" % len(failures) if failures else "all checks passed"))
 sys.exit(1 if failures else 0)

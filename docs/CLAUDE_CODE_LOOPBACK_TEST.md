@@ -167,6 +167,11 @@ Expect 1 000 / 10 000 / 100 000 / 1 000 000 ±1. Validates `scans_per_gate` arit
 real. Any single gate that deviates by more than ±1 count is a rollover bug. (Counter rollover
 at 2^32 needs ~12 h at 100 kHz — cover that with a unit test on synthetic arrays instead.)
 
+Since `CORE_TIMER` is a fault *check* rather than the source of `dt` (Communique 2), a rollover
+bug here shows up as a spurious `TIMING_FAULT` roughly every 107 s, not as a corrupted gate. Run
+this test once to confirm the check is clean; it is a nuisance-suppression test, not a
+data-integrity test, so it is lower priority than Tests 1 and 2.
+
 ### Test 4 — Frequency sweep → `min_period_ns`. 50 % duty.
 
 | ROLL | CONFIG_A | f_actual | high | low | counts/0.1 s |

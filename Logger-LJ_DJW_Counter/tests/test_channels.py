@@ -35,7 +35,11 @@ def close(a, b, rel=1e-9):
 print("[1] both channels present and wired as documented")
 check("two channels", ch.channel_names() == ["A_H8259", "B_R7154_590A"], ch.channel_names())
 a = ch.resolve("A_H8259")
-b = ch.resolve("B_R7154_590A", shaping_us=0.5)
+b_raw = ch.resolve("B_R7154_590A", shaping_us=0.5)
+# As shipped, channel B defaults to model "none": its tau band is 127 % of
+# nominal, past the 50 % break-even, so correcting is worse than reporting the
+# raw rate. b is what an explicit override to type2 gives.
+b = dict(b_raw, deadtime_model="type2")
 check("channel A on CIO0/DIO16", a["counter_dio"] == 16, a["counter_dio"])
 check("channel B on CIO1/DIO17", b["counter_dio"] == 17, b["counter_dio"])
 # the inversion that is easy to get backwards
@@ -51,8 +55,16 @@ except ch.ChannelError as exc:
 
 print("\n[2] tau and model, per Communique 4")
 check("A is type I", a["deadtime_model"] == "type1", a["deadtime_model"])
-check("B is type II -- paralyzable, it turns over", b["deadtime_model"] == "type2",
-      b["deadtime_model"])
+check("B's underlying model is type II -- paralyzable, it turns over",
+      b_raw["deadtime_model_default"] == "type2", b_raw.get("deadtime_model_default"))
+check("but as shipped the correction is withheld",
+      b_raw["deadtime_model"] == "none", b_raw["deadtime_model"])
+check("and the gate says why",
+      "TAU_BAND_PAST_BREAKEVEN" in b_raw["config_flags"], b_raw["config_flags"])
+check("tau band is 127 % of nominal, past the 50 % break-even",
+      abs(ch.tau_band_fraction(b_raw) - 1.2727) < 0.001, ch.tau_band_fraction(b_raw))
+check("channel A is type I and keeps its correction",
+      ch.correction_is_beneficial(a)[0] and a["deadtime_model"] == "type1")
 check("A tau = 55/67/80 ns",
       (a["tau_min_s"], a["tau_nom_s"], a["tau_max_s"]) == (55e-9, 67e-9, 80e-9),
       (a["tau_min_s"], a["tau_nom_s"], a["tau_max_s"]))

@@ -1,70 +1,32 @@
 # Logger-LJ_DJW_Counter
 
-A [SweepMe!](https://sweep-me.net) **Logger** driver for the high-speed counter
-pins on LabJack T-series DAQ hardware (T4 / T7), with optional conversion of
-counts to a rate in Hz.
+A [SweepMe!](https://sweep-me.net) **Logger** driver for PMT photon counting on
+a LabJack T7, hardware-gated by stream differencing with per-channel dead-time
+correction.
 
 Derived from the SweepMe! GmbH `Logger-Labjack_T-Series-Counter` driver, with
 local modifications (DJW). MIT licensed — see `license.txt`.
 
 ## What it does
 
-Configures the selected pins to the LabJack high-speed counter (DIO EF index 7),
-then on each measurement reads every counter, waits the gate time, reads them
-again, and reports the difference. Reading before and after rather than
-read-and-reset is what avoids losing the counts that fall in the ~30 µs bus
-round-trip.
+Counts PMT pulses on the T7 high-speed counter (DIO_EF index 7) and defines the
+gate by differencing the free-running counter across a fixed number of
+hardware-clocked stream scans. The counter is never reset, so there is no blind
+window, and the gate is timed by the T7's crystal rather than by the host.
 
-GUI fields:
+A dead-time correction is applied per gate and its uncertainty propagated, with
+every raw quantity recorded alongside so the correction stays reversible.
 
-| Field | Meaning |
-|---|---|
-| `Counter read pins` | Pins to count on, e.g. `CIO0` or `CIO0, CIO1` |
-| `Count time s` | Gate time. `measure()` blocks for this long |
-| `Correct counting to Hz` | Divide by the gate time to report a rate rather than a total |
-| `Bus time correction in s` | Allowance for the two bus round-trips, default 30 µs |
-| `Override clock` | Free a conflicting DIO_EF clock rather than failing — see below |
+**T7 only**, and firmware 1.0071 or newer — streamable `CORE_TIMER` and
+`STREAM_DATA_CAPTURE_16` are what the gate depends on. `initialize()` checks.
 
-Devices are addressed by serial number via the port string (`T4:SN440017833`),
-so multiple LabJacks on one host are unambiguous.
+Exactly one channel counts at a time; devices are addressed by serial number via
+the port string (`T7:SN470012345`).
 
-## Counts, rates, and the gate time
+For the GUI fields see [GUI parameters](#gui-parameters-and-what-happened-to-the-old-ones)
+below. The five command-response parameters this driver used to have are gone,
+and that section says what replaced each.
 
-With `Correct counting to Hz` set, `measure()` divides the count by
-`Count time s` and the columns are labelled `Hz`. Unset, the raw count is
-reported with a blank unit.
-
-Dividing by `Count time s` rather than by `Count time s - Bus time correction`
-is deliberate and correct. The base class sleeps for the *difference*, on the
-premise that the two bus round-trips consume the remainder, so the interval
-actually spanned by the two reads is `Count time s`. The bus correction is
-already accounted for by the time the count arrives here.
-
-That does mean the accuracy of a reported rate rests on the bus correction being
-about right for your host. If you need rates to be trustworthy at short gate
-times, measure the round-trip on your own machine rather than keeping the 30 µs
-default.
-
-## Override clock
-
-The high-speed counter contends with the DIO_EF clocks. Per
-`CLOCK_DISABLE_FOR_COUNTER`, on both T4 and T7 `CIO0`/`DIO16` clash with CLOCK1
-and `CIO1`/`DIO17` clash with CLOCK2.
-
-- **Set** (the default): the base class reads `DIO_EF_CLOCK0_ENABLE` and the
-  pin's conflicting clock register, writes 0 to whichever is enabled, and prints
-  a warning.
-- **Unset**: the clocks are left alone and the counter EF write fails with an
-  LJM error instead.
-
-So it is a "clobber the clock, or refuse to configure" switch, defaulting to
-clobber. Leave it set unless something else on the device is relying on those
-clocks, in which case you want the error.
-
-Counter pin names are translated before use: `CIOx` is not accepted by the
-counter and EF pin-set commands, so `EF_DIO_NAMES` maps `CIO0`–`CIO3` to
-`DIO16`–`DIO19`. Your chosen names are what appear as data columns; the
-translation happens in `configure()` and does not leak into the column headers.
 
 ## Requirements
 
@@ -82,31 +44,27 @@ byte-identical to upstream, and to the sibling
 [`Logger-LJ_ADC_DJW`](../Logger-LJ_ADC_DJW/) driver. **Change them in both or
 say why not** — see the [root README](../README.md#the-shared-files).
 
-All local change is in `main.py`:
+`main.py` has been rewritten around the stream path and no longer resembles
+upstream's. What remains of the original shape:
 
-- **`Correct counting to Hz`**, the substantive addition: a checkbox that turns
-  the count into a rate.
-- Default counter pin `CIO0` rather than upstream's `CIO1, CIO2`, and shortname
-  `LJ Counter` rather than `Labjack Tx Counter`.
 - `# Type: Logger` in place of upstream's `# Type: Switch`, and the same
   correction in the class docstring. That header is unreliable upstream in both
   directions — `Switch-PC_Midi` and `Switch-Keithley_2700` both declare
   `# Type: Logger` — so treat it as documentation, not as something the loader
   reads. The folder prefix picks the module, and `measure()`/`call()` are Logger
   semantics.
+- Shortname `LJ Counter` rather than `Labjack Tx Counter`.
 - The `load_source` shim described below.
 
-Two things fixed after the initial import, both worth knowing about if you have
-data recorded with the earlier version:
+The command-response acquisition, the `Correct counting to Hz` checkbox, the bus
+time correction and the multi-pin counter list are all gone; see
+[GUI parameters](#gui-parameters-and-what-happened-to-the-old-ones) for what
+replaced each. Two bugs fixed along the way are worth knowing about if you have
+data from the earlier version: rates were divided but left with a blank unit, so
+nothing in a saved file distinguished a rate from a total; and `self.variables`
+aliased `self.counter_pins` rather than copying it, which would have renamed the
+data columns to `DIO16`-style names had `configure()` ever mutated in place.
 
-- **Rates were labelled as if they were counts.** `self.units` was set to `[""]`
-  before `Correct counting to Hz` had been parsed, so with the box ticked the
-  values were divided but the unit column stayed blank — nothing in a saved file
-  distinguished a rate from a total. Units are now `Hz` or `""` to match.
-- `self.variables` was an alias of `self.counter_pins` rather than a copy. It
-  happened to behave, because `configure()` rebinds rather than mutates, but an
-  in-place edit there would have silently renamed the columns to `DIO16`-style
-  names. It is a copy now, and a test pins that down.
 
 ### SweepMe! and Python compatibility
 
@@ -131,8 +89,8 @@ dominant error term below ~100 kcps.
 
 Now the device's crystal triggers every scan, the counter free-runs, and the gate
 is defined entirely by *which two scans get subtracted*. Host timing cannot enter
-the measurement, and nothing is ever reset so there is no blind window. `dt_s` is
-read from `CORE_TIMER` rather than assumed. Rationale and register-level detail
+the measurement, and nothing is ever reset so there is no blind window. `dt_s` comes from the
+scan clock, with `CORE_TIMER` kept as an independent check on it. Rationale and register-level detail
 in [docs/](../docs/).
 
 Four modules do the work:
@@ -140,8 +98,8 @@ Four modules do the work:
 | Module | Contents |
 |---|---|
 | [`channels.py`](channels.py) | Per-channel dead-time and pin parameters, the swappable front ends and τ composition, the 590A shaping scaling, and the derived ceilings and turnover rates |
-| [`t7_stream.py`](t7_stream.py) | Pure arithmetic — 32-bit reconstruction, wrapped differences, gate extraction — plus `StreamCounter`: clock preamble, counter enable with read-back, channel switching, and `eStreamStart`/`eStreamRead` with the LJM module injected so it can be tested against a fake |
-| [`deadtime.py`](deadtime.py) | Type I and type II correction, exact uncertainty bands, the nine per-gate columns, the per-gate guards, and the sweep-level saturation check |
+| [`t7_stream.py`](t7_stream.py) | Pure arithmetic — 32-bit reconstruction, wrapped differences, gate extraction — plus `StreamCounter`: clock preamble, counter enable with read-back, gate-boundary control, and `eStreamStart`/`eStreamRead` with the LJM module injected so it can be tested against a fake |
+| [`deadtime.py`](deadtime.py) | Type I and type II correction, exact uncertainty bands, the thirteen per-gate columns, and the per-gate guards |
 | [`loopback_selftest.py`](loopback_selftest.py) | PWM→counter loopback: pin/clock validation, the three test ladders, the teardown-and-rebuild PWM sequence, and the JSON calibration sidecar |
 
 All four live here rather than in `Labjack_T_Series_BaseClass.py` deliberately.
@@ -161,10 +119,10 @@ untouched, because that file is byte-identical to upstream.
 | `Channel` | `A_H8259` (CIO0) or `B_R7154_590A` (CIO1). Selects pin, τ and model together |
 | `Gate time in s` | Integration time. Each point spans about **twice** this — see below |
 | `Scan rate in Hz` | Stream rate; the device's achieved rate is read back and used |
-| `Dead-time model` | Defaults to the channel's own. `none` records uncorrected rates |
+| `Dead-time model` | Defaults to the channel's own, except that channel B withholds it — see below. `none` records uncorrected rates |
 | `Front end` | Channel B's electronics |
 | `590A shaping in us` | **Must match the hardware.** Ignored for front ends without a shaping control |
-| `Allow provisional tau` | Required for the 9302 and SR400 |
+| `Allow provisional tau` | Required for the SR400 |
 
 Five parameters were removed, each because the stream path makes it unnecessary
 rather than because it was dropped:
@@ -176,7 +134,7 @@ rather than because it was dropped:
   now, in columns labelled `1/s`, so the ambiguity the old blank unit created
   cannot recur.
 - **`Bus time correction in s`** → gone. It existed to patch up a host-timed
-  gate; `dt_s` is now measured from `CORE_TIMER`, so there is nothing to patch.
+  gate; the gate is now crystal-locked, so there is nothing to patch.
 - **`Count time s`** → renamed `Gate time in s`.
 - **`Override clock`** → no longer optional. The preamble disables all three
   clocks unconditionally, because Clock0's factory default is enabled and blocks
@@ -231,6 +189,9 @@ The guards, and what each is for:
 | `TAU_INCONSISTENT` | type I, `m·τ_max ≥ 1` | **refused** — τ or the wiring is wrong |
 | `AMBIGUOUS` | type II, `m·τ_max ≥ 1/e` | **refused** — past the turnover, `m` is double-valued |
 | `RATE_ABOVE_CAP` | above the front end's documented cap | reported |
+| `RESPONSE_NOT_MODELLED` | above the front end's honest ceiling (~10.8 kcps on the 590A) | reported |
+| `TAU_BAND_PAST_BREAKEVEN` | τ known too poorly for correcting to beat not correcting | reported |
+| `BLR_DEGRADED` | shaped-pulse duty ≥ 0.3, so the effective threshold moves with rate | reported |
 | `PROVISIONAL_TAU` | front end not datasheet-confirmed | reported |
 | `SATURATED` | sweep-level: measured rate fell as drive rose | reported on the whole tail |
 
@@ -239,6 +200,42 @@ plausible τ is caught rather than let through. `SATURATED` exists because past
 the turnover every individual gate looks perfectly healthy — the failure is only
 visible across a sweep, and it is the one most likely to produce
 plausible-looking but wrong data.
+
+### Channel B: correcting it is worse than not
+
+Per [Communique 6](../docs/CLAUDE_CODE_590A.md), the paralyzable inversion
+diverges as `m·τ → 1/e`, so over-estimating τ over-corrects violently while
+under-estimating it stays small. There is no symmetry to average out:
+
+| True n | Raw error | Corrected, worst τ edge |
+|---|---|---|
+| 10 kcps | −0.9 % | +1.3 % |
+| 60 kcps | −5.4 % | **+9.3 %** |
+| 200 kcps | −16.4 % | **+119 %** |
+
+The reported value is 10 % wrong at **64 kcps corrected** against **115 kcps
+uncorrected** — so as shipped the correction costs a factor of 0.6. Break-even
+needs τ to ±45 %; the band is ±64 %.
+
+**So channel B defaults to `deadtime_model = "none"`.** It reports the raw rate,
+flags every gate `TAU_BAND_PAST_BREAKEVEN`, and puts the expected shortfall in its
+own `loss_expected` column — a bounded, monotonic, one-sided bias that cannot
+blow up. An explicit GUI override to `type2` is still honoured; the flag stays,
+and `correction_factor` shows whether it was applied.
+
+Only a paralyzable chain can be made worse by correcting, so this gate applies to
+`type2` only. Channel A and the future 9302 chain always benefit — 4.2× and 7.1×
+more usable rate.
+
+There is also a pile-up **gain** term of opposite sign to the loss, coefficient
+`(1−ε)²·p_sum` ≈ 0.045 at ε = 0.7 (bracketed 0.03–0.30), which goes into
+`sigma_sys`. It barely moves the ceiling though: at g = 0 the 10 % point is
+72 kcps against 64 at g = 0.15. **The τ band is what sets the ceiling, not the
+pile-up.**
+
+The fix is τ measured to ±20 % (which makes correcting worth ~175 kcps), an
+empirical response curve, or the 9302.
+
 
 ### Swappable front ends
 
@@ -250,12 +247,17 @@ reproducing both documented channels without being told their answers.
 | Front end | τ_nom | Model | 1 % ceiling | Provenance |
 |---|---|---|---|---|
 | ORTEC 590A | 1100 ns | type II | 14 kcps | datasheet |
-| ORTEC 9302 | 47 ns raw, 137 ns with a 100 ns one-shot | type I | 800 kcps | **provisional** |
+| ORTEC 9302 | 47 ns raw, 137 ns with a 100 ns one-shot | type I | ~700 kcps | datasheet |
 | SRS SR400 | needs a stated output width | type I | 800 kcps | **provisional** |
 
-The two provisional entries need `allow_provisional=True` and flag every gate
-`PROVISIONAL_TAU`. **Confirm their numbers against the datasheets before
-trusting a corrected rate.**
+Only the SR400 is still provisional: it needs `allow_provisional=True` and flags
+every gate `PROVISIONAL_TAU`. The 9302's figures came from its manual via
+Communique 5 — pulse-pair resolution <10 ns, typically 9 — and its own dead time
+is negligible against the T7 stage anyway, which is why its exact value barely
+matters. It also has a **rate monitor output** (>+2.0 V above a front-panel
+threshold, 0 ± 0.2 V below) that would make a hardware over-rate interlock
+straight into a spare DIO. Recorded in the table; not wired, since the module is
+not installed.
 
 Two 9302 problems that hold whatever its τ turns out to be, and that no
 correction can repair — both are configuration errors:
@@ -288,7 +290,8 @@ pins over the earlier documents:
 | Pin | CIO0 / DIO16 | CIO1 / DIO17 |
 | Model | type I | **type II — paralyzable, turns over** |
 | τ | 55 / **67** / 80 ns | 800 / **1100** / 2200 ns |
-| 1 % ceiling | ~800 kcps | **~14 kcps** |
+| 1 % ceiling | ~800 kcps | **~10.8 kcps uncorrected** |
+| Correcting is | worth 4.2x more usable rate | **worth 0.6x -- it hurts** |
 | Loopback clock | Clock**2** | Clock**1** |
 
 They differ by 16× in τ and ~56× in usable rate, and by model type, so they

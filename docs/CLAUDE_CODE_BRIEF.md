@@ -5,6 +5,12 @@ digital-input physics, carried as a **nominal value plus explicit bounds**, and 
 propagated into a reported systematic uncertainty. Everything is a configurable parameter
 with the defaults below.
 
+**Timing requirement: gate length reliable to ~50 µs out of 0.1 s (500 ppm).** The stream clock
+delivers 20 ppm, a 25× margin, at no cost — so no effort should go into timing beyond using the
+scan clock correctly. For scale, the dead-time systematic is 0.1–7 % depending on channel and
+rate, i.e. **100–1000× larger than the entire timing budget.** Everything expensive in this
+project is downstream of τ, not of the clock.
+
 ---
 
 ## 1. Acquisition: stream + differencing (final)
@@ -43,18 +49,49 @@ Rules that are not optional:
 * Use `ScanRate_actual` returned by `eStreamStart`, not the requested value.
 * Reconstruct 32-bit: `val = LSW + 65536*MSW`; `STREAM_DATA_CAPTURE_16` must immediately
   follow each 32-bit channel.
-* Rollover: `(c1 - c0) % 2**32` for counts and for `CORE_TIMER` (40 MHz, wraps at 107.4 s).
+* Rollover: `(c1 - c0) % 2**32` for the counter (wraps every 71 min at 1 Mcps, 12 h at
+  100 kcps) and for `CORE_TIMER` (40 MHz, wraps every 107.4 s).
 * Float64 on the host only. Do not do counter arithmetic in Lua (23-bit integer limit).
 * Monitor `DeviceScanBacklog` / `LJMScanBacklog`; screen for LJM's `-9999` sentinel.
-* Cross-check `dt_core_timer` against `ScansPerGate / ScanRate_actual`; flag mismatch > 0.1 %.
+* **Never difference across a stream stop/start or a gap of unknown duration.** `% 2**32` is only
+  valid if fewer than 2^32 true counts elapsed between the two samples — 71 min at 1 Mcps, 12 h at
+  100 kcps. Within a running stream at 1 kHz that margin is ~4 million×, so the modulo is exact.
+  Across a paused stream it is a silent lie. Start every stream session with a fresh baseline.
+* **Persist the absolute `cnt` and `tic` values per gate, not only the differences.** Two extra
+  columns, and they make any wrap, gap, or fault diagnosable offline and allow re-binning.
 
-Per gate:
+Per gate — **`dt` comes from the scan clock, not from `CORE_TIMER`**:
 
 ```python
 N_raw = (cnt[i1] - cnt[i0]) % 2**32
-dt_s  = ((tic[i1] - tic[i0]) % 2**32) / 40e6
+dt_s  = scans_per_gate / scan_rate_actual        # exact, crystal-locked, no rollover
 m     = N_raw / dt_s
+
+# CORE_TIMER is a fault detector, not the measurement
+dt_chk = ((tic[i1] - tic[i0]) % 2**32) / 40e6
+if abs(dt_chk - dt_s) > 1e-4 * dt_s:
+    flags |= TIMING_FAULT                        # dropped scans, or wrong scan rate used
 ```
+
+This ordering matters. The stream clock gives a gate that is uniform by construction and
+accurate to the crystal's ~20 ppm — 2 µs on a 0.1 s gate. `CORE_TIMER` is 25 ns-resolution but
+it is a 32-bit quantity that wraps every 107.4 s, so putting it in the *primary* data path means
+a missing `% 2**32` silently corrupts one gate every ~107 s. Putting it in the *check* path
+inverts the risk: the same bug then produces a loud spurious `TIMING_FAULT` instead of a bad
+number. Keep it in the scan list — it costs 2 samples per scan — but never divide by it.
+
+**Do not periodically reset either quantity.** `CORE_TIMER` (address 61520) is a free-running
+read-only 32-bit system timer at half core clock, i.e. 40 MHz; there is nothing to reset.
+Resetting the *counter* is possible only via `READ_A_AND_RESET` or a DIO_EF disable/enable, both
+of which discard 10–30 µs of live time. Out of a 0.1 s gate that is a **100–300 ppm bias of
+unknown magnitude** — it consumes a fifth to a half of the entire 500 ppm timing budget, once per
+reset, in exchange for protecting against a modular-subtraction bug that cannot occur inside a
+running stream. Free-running counters plus modular arithmetic is the robust design; periodic
+resets replace a provably correct one-liner with a second code path and a race.
+
+For an absolute time anchor — which is the legitimate version of this instinct — read a wall
+clock once per sweep point, not a device counter: the host clock, or on a T7-Pro `RTC_TIME_S`
+(address 61500, requires firmware ≥ 1.0297). One read per point, no effect on any gate.
 
 ---
 
@@ -153,7 +190,7 @@ ignorance dominates and only a calibration can improve it.
 | Name | Default | Notes |
 |---|---|---|
 | `counter_dio` | 16 or 17 | CIO0 = channel A, CIO1 = channel B; one at a time |
-| `scan_rate_hz` | 1000.0 | hardware clock |
+| `scan_rate_hz` | 1000.0 | hardware clock; 100.0 is also fine (10 ms re-bin granularity, 10× less data) |
 | `gate_s` | 0.1 | → `scans_per_gate = round(gate_s * scan_rate_actual)` |
 | `deadtime_model` | `"type1"` | `none` \| `type1` \| `type2` |
 | `tau_nom_s` | 173e-9 | |
@@ -219,7 +256,7 @@ averaging gates — it does not average down.
 | `m*tau_max >= 1` (type I) | `TAU_INCONSISTENT`; refuse to report a corrected rate |
 | `m*tau >= 1/e` (type II) | `AMBIGUOUS`; refuse |
 | corrected rate super-linear vs. attenuation | suspect double counting from ringing — add RC snubber at the counter pin |
-| `dt_s` vs `scans/scan_rate` mismatch > 0.1 % | `TIMING_FAULT` |
+| `CORE_TIMER` check vs `scans/scan_rate` mismatch > 0.01 % | `TIMING_FAULT` — dropped scans, or a missing `% 2**32` in the check path |
 
 ---
 

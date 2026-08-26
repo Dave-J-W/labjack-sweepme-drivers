@@ -10,7 +10,7 @@ Three findings change the plan. Read §1 before writing any code.
 | τ range | 55–80 ns | 800–2200 ns |
 | Model | type I (non-paralyzable) | **type II (paralyzable, turns over)** |
 | Dominated by | the T7 counter, not the module | the 590A shaping amplifier |
-| 1 % ceiling | ~800 kcps | **~14 kcps** |
+| 1 % ceiling | ~800 kcps | **~11 kcps uncorrected** (see Communique 6) |
 | Pin (as wired) | **CIO0 / DIO16** | **CIO1 / DIO17** |
 
 The two channels differ by a factor of 16 in dead time and ~60 in usable rate. They must not
@@ -201,7 +201,13 @@ post-correction systematic is `n·δτ`, that is what limits this channel.
 | 3e4 | 29 026 | 3.25 % | 1.0336 | 2.10 % | 0.05 % | 1.86 % | 2.80 % |
 | 1e5 | 89 583 | 10.42 % | 1.1163 | 7.00 % | 0.54 % | 1.06 % | 7.10 % |
 
-Ceilings: 0.5 % at 7.1 kcps, **1 % at 14 kcps**, 2 % at 29 kcps, 5 % at 71 kcps.
+Ceilings: 0.5 % at 7.1 kcps, 1 % at 14 kcps, 2 % at 29 kcps, 5 % at 71 kcps.
+
+> **Superseded — read Communique 6.** This table assumes τ uncertainty is the only error and that
+> correcting is always better than not. Both are wrong for this chain. With τ_max = 2× τ_nom, the
+> paralyzable inversion over-corrects violently near the turnover, so **correcting is worse than
+> reporting the raw rate above ~60 kcps.** The 10 % error point is 64 kcps corrected, 115 kcps
+> uncorrected. Default channel B to `deadtime_model = "none"` until τ is measured to ±20 %.
 
 Below ~3 kcps the 0.1 s Poisson noise (>5 %) swamps everything and the correction is cosmetic.
 Between 10 kcps and 100 kcps the correction is worth applying but the τ ignorance dominates.

@@ -115,42 +115,92 @@ FRONTENDS = {
         "output_amplitude_v": 5.0,
         "counts_internally": False,
         "shaping_scalable": True,
-        # well below the 334 kcps turnover at tau_nom
+        # Above this nothing is defensible: the duty factor reaches 1.0 at
+        # 333 kcps and the paralyzable turnover is 334 kcps, which is not a
+        # coincidence -- both are the shaped pulse occupying the whole trace.
         "max_rate_cps": 1.0e5,
+        # Where the *uncorrected* rate is 1 % low. The uncorrected figure is the
+        # one that matters on this chain, because correcting it with a
+        # factor-of-two tau band is worse than not -- see
+        # correction_is_beneficial(). 10 % uncorrected is 115 kcps.
+        "recommended_max_rate_cps": 10.8e3,
+        # Pile-up GAIN, which no dead-time model contains. A PMT counting single
+        # photons has a broad pulse-height distribution and ~30 % of real
+        # photoelectrons sit below the LLD; two such pulses inside the peaking
+        # time can sum *over* threshold and create a count that would not exist
+        # at low rate. First order in n*tau, opposite sign to the loss, so the
+        # raw data look more linear than the physics is.
+        #
+        # The coefficient is (1 - eps)^2 * p_sum, NOT (1 - eps^2) * p_sum: the
+        # extra count needs *neither* pulse to clear the LLD alone, since one
+        # that already does is counted once regardless. With eps = 0.7 that is
+        # 0.045, an order of magnitude below the 0.25 an earlier draft quoted.
+        # eps is unknown, so bracket it and take the middle.
+        "pileup_gain_coeff": 0.15,
+        "pileup_gain_coeff_range": (0.03, 0.30),
+        # Shaped-pulse footprint, ~6 shaping constants. n * footprint is the duty
+        # factor; past ~0.3 the baseline restorer runs short of baseline between
+        # pulses and the effective threshold -- hence the detection efficiency --
+        # becomes rate-dependent in a way specifications cannot predict.
+        "shaped_footprint_s": 3.0e-6,
+        "blr_duty_warn": 0.30,
+        # The SCA output is 500 ns wide, so two triggers closer than that merge
+        # into one rising edge. tau can never be below this whatever the shaping.
+        "tau_floor_s": 500e-9,
         "notes": (
             "Pile-up in the shaping amplifier sets tau, and it extends, so this "
             "front end is paralyzable and turns over. The 500 ns SCA output is "
             "subsumed: survivors are already >800 ns apart. +5 V clears the T7 "
-            "threshold comfortably."
+            "threshold comfortably. BUT the dead-time model is the wrong "
+            "functional form for this chain -- there is a pile-up gain term of "
+            "opposite sign, and a rate-dependent effective threshold once the "
+            "baseline restorer runs short of baseline. Correction removes only "
+            "about 31 % of the error at any rate, against ~90 % on channel A. "
+            "Work below recommended_max_rate_cps; between 10 and 100 kcps the "
+            "data carry a 1-7 % systematic that correction only partly removes. "
+            "The fix is an empirical response curve or, better, the 9302."
         ),
     },
     "ORTEC_9302": {
         "label": "ORTEC 9302 amplifier-discriminator",
-        "provenance": "provisional",
-        # A fast amp-discriminator, so its own pair resolution is nanoseconds and
-        # the T7 will dominate -- which is the point of the swap. The bounds are
-        # deliberately wide pending the datasheet.
+        # Confirmed against the manual via Communique 5 section 2: single-wide NIM,
+        # 100 MHz, pulse-pair resolution <10 ns (typically 9), gain x20/x200,
+        # dc-coupled 50 ohm input with 50 mV maximum linear amplitude, walk <=2 ns.
+        "provenance": "datasheet",
         "own_tau_min_s": 5e-9,
-        "own_tau_nom_s": 10e-9,
-        "own_tau_max_s": 20e-9,
+        "own_tau_nom_s": 9e-9,           # typical pulse-pair resolution
+        "own_tau_max_s": 10e-9,          # the datasheet's "<10 ns" bound
         "own_model": "type2",
         "output_width_s": 10e-9,
         "output_kind": "nim_fast_negative",
         "output_amplitude_v": -0.8,
         "counts_internally": False,
         "shaping_scalable": False,
+        "gain_options": (20, 200),
+        "input_impedance_ohm": 50,
+        "max_linear_input_v": 0.050,
+        "walk_s": 2e-9,
+        # >+2.0 V when the rate is at or above a front-panel threshold, 0 +/- 0.2 V
+        # below: T7-readable logic levels straight into a spare DIO. Communique 5
+        # calls this a better saturation guard than anything inferable from the
+        # count stream, because it needs no sweep-value knowledge and cannot false
+        # positive on a spectrum. Not wired yet -- the module is not installed.
+        "rate_monitor_thresholds_hz": (1e3, 1e4, 1e5, 1e6),
+        "rate_monitor_high_v": 2.0,
         # no turnover once the T7 stage dominates, so the cap is set by loss and
         # accuracy rather than by ambiguity -- same regime as channel A
         "max_rate_cps": 1.0e6,
         "notes": (
-            "PROVISIONAL -- confirm pulse-pair resolution and output width against "
-            "the datasheet before trusting a corrected rate. Two structural "
-            "problems regardless of the numbers: fast-negative NIM (-0.8 V into "
-            "50 ohm) never crosses the T7's ~2.1 V high threshold, so a NIM->TTL "
-            "converter is required; and a ~10 ns output is far below the T7's "
-            "25-50 ns countable width, so a pulse stretcher is required too. A "
-            "non-retriggerable 74HC221 one-shot at ~100 ns solves both the width "
-            "and the model type at once."
+            "Two structural problems, both hardware and neither correctable: "
+            "fast-negative NIM (-0.8 V into 50 ohm) never crosses the T7's ~2.1 V "
+            "high threshold, so a NIM->TTL converter is required; and the ~10 ns "
+            "output is far below the T7's 25-50 ns countable width, so a pulse "
+            "stretcher is required too. One part fixes both -- a non-retriggerable "
+            "74HC221 at ~100 ns near the T7, which also makes the stage type I by "
+            "construction and makes tau a quantity you set rather than infer. The "
+            "module's own 9 ns pair resolution is then negligible, which is why "
+            "its exact value barely matters. Has a rate monitor output usable as a "
+            "hardware over-rate interlock; not wired, module not installed."
         ),
     },
     "SRS_SR400": {
@@ -338,10 +388,15 @@ def tau_for_shaping(shaping_us):
         raise ChannelError(msg)
     scale = shaping_us / REFERENCE_SHAPING_US
     base = CHANNELS["B_R7154_590A"]
+    # The SCA output is 500 ns wide, so two triggers closer than that merge into
+    # one rising edge: tau cannot go below it however short the shaping. At the
+    # 0.5 us setting tau_min is already 800 ns, so this only bites if a future
+    # amplifier offers something faster.
+    floor = FRONTENDS["ORTEC_590A"]["tau_floor_s"]
     return {
-        "tau_min_s": base["tau_min_s"] * scale,
-        "tau_nom_s": base["tau_nom_s"] * scale,
-        "tau_max_s": base["tau_max_s"] * scale,
+        "tau_min_s": max(floor, base["tau_min_s"] * scale),
+        "tau_nom_s": max(floor, base["tau_nom_s"] * scale),
+        "tau_max_s": max(floor, base["tau_max_s"] * scale),
         "peaking_s": SHAPING_TO_PEAKING * shaping_us * 1e-6,
         "shaping_us": shaping_us,
     }
@@ -435,6 +490,11 @@ def resolve(name, shaping_us=None, frontend=None, allow_provisional=False,
     # by its turnover, which a type I front end does not have at all
     if fe.get("max_rate_cps"):
         spec["max_rate_cps"] = fe["max_rate_cps"]
+    for key in ("recommended_max_rate_cps", "pileup_gain_coeff",
+                "pileup_gain_coeff_range", "shaped_footprint_s", "blr_duty_warn",
+                "tau_floor_s"):
+        if fe.get(key) is not None:
+            spec[key] = fe[key]
 
     amplitude = (presented_amplitude_v if presented_amplitude_v is not None
                  else fe["output_amplitude_v"])
@@ -444,7 +504,17 @@ def resolve(name, shaping_us=None, frontend=None, allow_provisional=False,
     spec["t7_input_ok"] = ok
     spec["t7_input_problems"] = problems
 
+    beneficial, reason = correction_is_beneficial(spec)
+    if not beneficial:
+        # default off rather than correct badly. An explicit GUI choice still
+        # overrides this, which is why it is a default and not a refusal.
+        spec["deadtime_model_default"] = spec["deadtime_model"]
+        spec["deadtime_model"] = "none"
+        spec["correction_withheld_reason"] = reason
+
     flags = []
+    if not beneficial:
+        flags.append("TAU_BAND_PAST_BREAKEVEN")
     if provisional:
         flags.append("PROVISIONAL_TAU")
     if not ok:
@@ -469,6 +539,52 @@ def _validate(spec):
 
 
 # --- derived limits ---------------------------------------------------------
+
+# Above this fractional tau band width, correcting a paralyzable channel is
+# worse than reporting the raw rate. See correction_is_beneficial().
+TAU_BAND_CORRECTION_LIMIT = 0.5
+
+
+def tau_band_fraction(spec):
+    """Full tau band width as a fraction of the nominal."""
+    return (spec["tau_max_s"] - spec["tau_min_s"]) / spec["tau_nom_s"]
+
+
+def correction_is_beneficial(spec):
+    """Whether applying the dead-time model beats reporting the raw rate.
+
+    Only a paralyzable chain can be made *worse* by correcting, and this is not
+    obvious, so the reasoning is worth keeping.
+
+    The raw measured rate errs gently: always low, by roughly n*tau, and it never
+    blows up. The paralyzable inversion n = -W0(-m*tau)/tau errs violently,
+    because it diverges as m*tau -> 1/e. Over-estimating tau therefore
+    over-corrects catastrophically -- +119 % at 200 kcps on channel B -- while
+    under-estimating it stays quietly small at -2.3 %. There is no symmetry to
+    average out.
+
+    Break-even for channel B is a tau known to about +/-45 %. As shipped the band
+    is +/-64 %, so correcting reaches 10 % error at 64 kcps where simply
+    reporting the raw rate reaches it at 115 kcps: the correction costs a factor
+    of 0.6. Type I has no such divergence and always benefits.
+
+    Returns (beneficial, reason).
+    """
+    if spec.get("deadtime_model") != "type2":
+        return True, ""
+    frac = tau_band_fraction(spec)
+    if frac > TAU_BAND_CORRECTION_LIMIT:
+        reason = (
+            "tau band is %.0f %% of nominal, above the %.0f %% break-even: the "
+            "paralyzable inversion diverges near the turnover, so correcting with "
+            "a band this wide is worse than reporting the raw rate. Reporting raw, "
+            "with the expected loss in its own column. Measure tau to +/-20 %% to "
+            "make the correction worth applying."
+            % (frac * 100, TAU_BAND_CORRECTION_LIMIT * 100)
+        )
+        return False, reason
+    return True, ""
+
 
 def delta_tau(spec):
     """Half-width of the tau band. This is what sets the accuracy ceiling.

@@ -88,13 +88,13 @@ def main():
     check("no unresolved f-string braces in the rendered HTML",
           "{" not in dev.description and "}" not in dev.description)
 
-    print("\n[4] the nine output columns")
+    print("\n[4] the thirteen output columns")
     dtm = sys.modules[DRIVER_NAME + ".deadtime"]
-    check("variables are the nine columns",
+    check("variables are the thirteen columns",
           dev.variables == list(dtm.Correction.COLUMNS), dev.variables)
     check("units are declared for each", len(dev.units) == len(dev.variables))
     check("plottype and savetype line up",
-          len(dev.plottype) == 9 and len(dev.savetype) == 9)
+          len(dev.plottype) == 13 and len(dev.savetype) == 13)
 
     print("\n[5] the GUI fields the stream path needs")
     gui = dev.set_GUIparameter()
@@ -107,7 +107,13 @@ def main():
           set(gui["Front end"]) >= {"ORTEC_590A", "ORTEC_9302", "SRS_SR400"},
           gui["Front end"])
     check("shaping offers the switch positions",
-          gui["590A shaping in us"] == ["0.5", "1.5", "3.0"], gui["590A shaping in us"])
+          gui["590A shaping in us"][1:] == ["0.5", "1.5", "3.0"],
+          gui["590A shaping in us"])
+    # no usable default: tau_B is 2.2x the shaping, so a silently wrong value
+    # scales every corrected rate on channel B
+    check("and the first option is not a usable value",
+          gui["590A shaping in us"][0] not in ("0.5", "1.5", "3.0"),
+          gui["590A shaping in us"][0])
     check("provisional tau is off by default", gui["Allow provisional tau"] is False)
 
     # the command-response parameters are gone on purpose

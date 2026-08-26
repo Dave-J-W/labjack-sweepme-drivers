@@ -123,7 +123,8 @@ class Gate:
     length are kept rather than just the rate.
     """
 
-    __slots__ = ("index", "counts_raw", "dt_s", "rate_measured", "flags")
+    __slots__ = ("index", "counts_raw", "dt_s", "rate_measured", "flags",
+                 "dt_check_s", "counter_abs", "core_timer_abs")
 
     def __init__(self, index, counts_raw, dt_s, flags=()):
         self.index = index
@@ -131,12 +132,24 @@ class Gate:
         self.dt_s = float(dt_s)
         self.rate_measured = self.counts_raw / self.dt_s if self.dt_s > 0 else float("nan")
         self.flags = tuple(flags)
+        # what CORE_TIMER thought the gate was. Diagnostic only -- never the
+        # measurement. See gates_from_scans().
+        self.dt_check_s = float("nan")
+        # the absolute cumulative values at this gate's closing scan. Kept
+        # because differences alone cannot tell a wrap from a gap: with these,
+        # consecutive gates can be checked for contiguity offline, and the data
+        # re-binned. Two extra columns for that is a good trade.
+        self.counter_abs = float("nan")
+        self.core_timer_abs = float("nan")
 
     def as_dict(self):
         return {
             "index": self.index,
             "counts_raw": self.counts_raw,
             "dt_s": self.dt_s,
+            "dt_check_s": self.dt_check_s,
+            "counter_abs": self.counter_abs,
+            "core_timer_abs": self.core_timer_abs,
             "rate_measured": self.rate_measured,
             "flags": list(self.flags),
         }
@@ -149,16 +162,30 @@ class Gate:
 
 
 def gates_from_scans(counter, timer, scans_per_gate, scan_rate_actual=None,
-                     dt_tolerance=1e-3, first_index=0):
+                     dt_tolerance=1e-4, first_index=0):
     """Turn per-scan cumulative arrays into completed gates.
 
     A gate needs the scan at each of its edges, so N+1 scans give N gates; the
     trailing partial gate is left for the caller to carry into the next read.
 
-    dt_s comes from CORE_TIMER -- measured, not assumed. When scan_rate_actual is
-    given, the expected length is cross-checked against it and a mismatch beyond
-    dt_tolerance (fractional) flags TIMING_FAULT, which is what dropped scans
-    look like.
+    **dt_s comes from the scan clock, and CORE_TIMER only checks it.** The
+    ordering is deliberate and it is not the obvious one, so the reasoning is
+    worth keeping:
+
+      * scans_per_gate / scan_rate_actual is uniform by construction and
+        accurate to the crystal's ~20 ppm -- 2 us on a 0.1 s gate, against a
+        requirement of ~50 us. It cannot roll over, because it is not a
+        difference of anything.
+      * CORE_TIMER has 25 ns resolution, which sounds better, but it is a 32-bit
+        counter that wraps every 107.4 s. In the *primary* path a missing
+        modulo silently corrupts one gate every ~107 s. In the *check* path the
+        same bug is a loud spurious TIMING_FAULT instead. Same bug, inverted
+        consequence.
+
+    So CORE_TIMER stays in the scan list -- it costs two samples per scan and it
+    turns "the datasheet says the clock is good" into "the device agrees" -- but
+    it is never divided by. A mismatch beyond dt_tolerance (fractional, 1e-4)
+    flags TIMING_FAULT, which is what dropped scans look like.
 
     Pass scan_rate_actual from eStreamStart, never the requested rate: above
     152.588 Hz the device quantises the scan interval to a multiple of 100 ns.
@@ -169,8 +196,12 @@ def gates_from_scans(counter, timer, scans_per_gate, scan_rate_actual=None,
     if len(counter) != len(timer):
         msg = f"counter and timer differ in length: {len(counter)} vs {len(timer)}"
         raise StreamError(msg)
+    if not scan_rate_actual or scan_rate_actual <= 0:
+        msg = ("scan_rate_actual is required and must be positive: the gate length "
+               "is derived from it, not from CORE_TIMER")
+        raise StreamError(msg)
 
-    expected_dt = scans_per_gate / scan_rate_actual if scan_rate_actual else None
+    dt_s = scans_per_gate / scan_rate_actual
 
     gates = []
     n_complete = (len(counter) - 1) // scans_per_gate
@@ -178,16 +209,19 @@ def gates_from_scans(counter, timer, scans_per_gate, scan_rate_actual=None,
         i0 = j * scans_per_gate
         i1 = i0 + scans_per_gate
         counts = wrapped_delta(counter[i0], counter[i1])
-        ticks = wrapped_delta(timer[i0], timer[i1])
-        dt_s = ticks / CORE_TIMER_HZ
 
+        # the check path: measured, and allowed to be wrong without taking the
+        # data with it
+        dt_check = wrapped_delta(timer[i0], timer[i1]) / CORE_TIMER_HZ
         flags = []
-        if dt_s <= 0:
-            flags.append("TIMING_FAULT")
-        elif expected_dt and abs(dt_s - expected_dt) / expected_dt > dt_tolerance:
+        if abs(dt_check - dt_s) > dt_tolerance * dt_s:
             flags.append("TIMING_FAULT")
 
-        gates.append(Gate(first_index + j, counts, dt_s, flags))
+        gate = Gate(first_index + j, counts, dt_s, flags)
+        gate.dt_check_s = dt_check
+        gate.counter_abs = counter[i1]
+        gate.core_timer_abs = timer[i1]
+        gates.append(gate)
 
     consumed = n_complete * scans_per_gate
     return gates, consumed
@@ -303,32 +337,6 @@ class StreamCounter:
             raise CounterEnableError(msg)
         return True
 
-    def switch_channel(self, counter_dio, gate_s=None):
-        """Move acquisition to the other channel's counter.
-
-        Stop the stream, disable the outgoing counter, re-run the preamble,
-        enable the incoming one, restart. Carried scans and gate indices are
-        discarded, because a gate that straddled the switch would mix two
-        detectors with dead times a factor of 16 apart.
-        """
-        was_running = self._running
-        self.stop()
-        if counter_dio != self.counter_dio:
-            self.disable_counter(self.counter_dio)
-        self.counter_dio = counter_dio
-        if gate_s is not None:
-            self.gate_s = float(gate_s)
-
-        self._carry_counter = []
-        self._carry_timer = []
-        self._next_gate_index = 0
-
-        self.configure_counter()
-        self.configure_stream()
-        if was_running:
-            self.start()
-        return self.counter_dio
-
     def configure_stream(self, buffer_size_bytes=32768, resolution_index=0):
         self.ljm.eWriteName(self.handle, "STREAM_CLOCK_SOURCE", 0)
         self.ljm.eWriteName(self.handle, "STREAM_RESOLUTION_INDEX", resolution_index)
@@ -337,7 +345,18 @@ class StreamCounter:
     # -- lifecycle --
 
     def start(self):
-        """Start streaming and adopt the scan rate the device reports."""
+        """Start streaming and adopt the scan rate the device reports.
+
+        Any carried scans are dropped first, and that is not tidiness. The
+        modular difference is only valid if fewer than 2^32 true counts elapsed
+        between the two samples -- 71 min at 1 Mcps, 12 h at 100 kcps. Inside a
+        running stream at 1 kHz the margin is about four million fold, so the
+        modulo is exact. Across a stop/start, or any gap of unknown length, it is
+        a silent lie. So every stream session begins from a fresh baseline.
+        """
+        self._carry_counter = []
+        self._carry_timer = []
+
         names = counter_scan_list(self.counter_dio)
         addresses = self.ljm.namesToAddresses(len(names), names)[0]
 

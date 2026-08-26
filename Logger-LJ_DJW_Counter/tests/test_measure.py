@@ -106,12 +106,12 @@ def main():
     print("python     :", sys.version.split()[0])
     print("driver     :", DRIVER_NAME)
 
-    print("\n[1] the nine columns are declared as variables")
+    print("\n[1] the thirteen columns are declared as variables")
     dev = mod.Device()
-    check("nine variables", len(dev.variables) == 9, len(dev.variables))
+    check("thirteen variables", len(dev.variables) == 13, len(dev.variables))
     check("named as the brief specifies",
           dev.variables == list(dtm.Correction.COLUMNS), dev.variables)
-    check("units line up", len(dev.units) == 9 and dev.units[1] == "s", dev.units)
+    check("units line up", len(dev.units) == 13 and dev.units[1] == "s", dev.units)
     check("rate columns carry 1/s",
           dev.units[dev.variables.index("rate_corrected")] == "1/s", dev.units)
     check("flags is saved but not plotted",
@@ -160,7 +160,10 @@ def main():
                                     **{"590A shaping in us": "0.5"}))
     check("channel B resolves to CIO1", dev.parameters["counter_dio"] == 17,
           dev.parameters["counter_dio"])
-    check("type II model", dev.parameters["deadtime_model"] == "type2",
+    # as shipped the correction is withheld on channel B: the tau band is 127 % of
+    # nominal, past break-even, so correcting is worse than reporting raw
+    check("the correction is withheld by default",
+          dev.parameters["deadtime_model"] == "none",
           dev.parameters["deadtime_model"])
     check("tau 1.1 us", close(dev.parameters["tau_nom_s"], 1.1e-6),
           dev.parameters["tau_nom_s"])
@@ -177,19 +180,20 @@ def main():
           dev.parameters["tau_nom_s"])
 
     print("\n[4] a provisional front end needs the opt-in")
+    # the 9302's figures came from its manual via Communique 5, so only the
+    # SR400 is still a guess
     try:
         mod.Device().get_GUIparameter(
-            gui_params(mod, Channel="B_R7154_590A", **{"Front end": "ORTEC_9302"}))
-        check("9302 refused without the opt-in", False, "no exception")
+            gui_params(mod, Channel="B_R7154_590A", **{"Front end": "SRS_SR400"}))
+        check("SR400 refused without the opt-in", False, "no exception")
     except Exception as exc:  # noqa: BLE001
-        check("9302 refused without the opt-in", "provisional" in str(exc).lower(),
+        check("SR400 refused without the opt-in", "provisional" in str(exc).lower(),
               str(exc)[:70])
     dev = mod.Device()
     dev.get_GUIparameter(gui_params(mod, Channel="B_R7154_590A",
-                                    **{"Front end": "ORTEC_9302",
-                                       "Allow provisional tau": True}))
-    check("with the opt-in it resolves", dev.parameters["frontend"] == "ORTEC_9302",
-          dev.parameters["frontend"])
+                                    **{"Front end": "ORTEC_9302"}))
+    check("the 9302 resolves without one now",
+          dev.parameters["frontend"] == "ORTEC_9302", dev.parameters["frontend"])
     # ... but initialize() still refuses it, because the NIM level cannot drive a T7
     message = ""
     try:
@@ -241,11 +245,11 @@ def main():
           dev.parameters.get("scans_per_gate"))
     check("stream configured", ("STREAM_CLOCK_SOURCE", 0) in fake.writes)
 
-    print("\n[7] measure() produces the nine columns, correctly")
+    print("\n[7] measure() produces the thirteen columns, correctly")
     dev.measure()
     row = dev.call()
     cols = dict(zip(dev.variables, row))
-    check("nine values returned", len(row) == 9, len(row))
+    check("thirteen values returned", len(row) == 13, len(row))
     # 100 counts/scan x 100 scans = 10000 counts in 0.1 s -> 100 kcps measured
     check("counts_raw = 10000", cols["counts_raw"] == 10000, cols["counts_raw"])
     check("dt_s = 0.1 exactly", close(cols["dt_s"], 0.1), cols["dt_s"])
@@ -276,7 +280,8 @@ def main():
           dtm.bits_to_flags(33))
     check("an unknown name is not silently dropped",
           dtm.flags_to_bits(("SOMETHING_NEW",)) == dtm.UNKNOWN_FLAG_BIT)
-    check("and reads back as unknown", "UNKNOWN_FLAG" in dtm.bits_to_flags(1 << 15))
+    check("and reads back as unknown",
+          "UNKNOWN_FLAG" in dtm.bits_to_flags(dtm.UNKNOWN_FLAG_BIT))
     check("no flag shares a bit",
           len(set(dtm.FLAG_BITS.values())) == len(dtm.FLAG_BITS), dtm.FLAG_BITS)
 
@@ -312,8 +317,12 @@ def main():
     turn = FakeLJM(counts_per_scan=200)         # 200 kcps, past 167 kcps worst case
     base.ljm = turn
     dev3 = mod.Device()
+    # the AMBIGUOUS refusal only exists when the correction is actually applied,
+    # and channel B now withholds it by default -- so override the model, which is
+    # what the GUI dropdown is for
     dev3.get_GUIparameter(gui_params(mod, Channel="B_R7154_590A",
-                                     **{"590A shaping in us": "0.5"}))
+                                     **{"590A shaping in us": "0.5",
+                                        "Dead-time model": "type2"}))
     dev3.initialize()
     dev3.handle = 1
     dev3.dev_type = "T7"
@@ -339,6 +348,78 @@ def main():
     check("counter disabled on the way out", turn.registers.get("DIO17_EF_ENABLE") == 0,
           turn.registers.get("DIO17_EF_ENABLE"))
     check("a second unconfigure is harmless", dev3.unconfigure() is None)
+
+    print("\n[12b] the shaping parameter has no usable default")
+    # tau_B is 2.2x the shaping, so a wrong value scales every corrected rate on
+    # channel B and nothing in the data looks wrong. Blocking beats defaulting.
+    gui = mod.Device().set_GUIparameter()
+    check("the first shaping option is a placeholder",
+          gui["590A shaping in us"][0] not in ("0.5", "1.5", "3.0"),
+          gui["590A shaping in us"][0])
+    try:
+        mod.Device().get_GUIparameter(gui_params(mod, Channel="B_R7154_590A"))
+        check("channel B refuses to configure unset", False, "no exception")
+    except ValueError as exc:
+        check("channel B refuses to configure unset", "no default" in str(exc),
+              str(exc)[:70])
+    # channel A has no shaping amplifier, so the placeholder must not block it
+    dev_a = mod.Device()
+    dev_a.get_GUIparameter(gui_params(mod, Channel="A_H8259"))
+    check("channel A is unaffected by it", close(dev_a.parameters["tau_nom_s"], 67e-9))
+
+    print("\n[12c] gates longer than a second are refused")
+    # LJM's host-side buffering becomes the limit and is uncharacterised here;
+    # averaging short gates gives the same statistics and a variance diagnostic
+    for gate, ok in ((1.0, True), (1.5, False), (10.0, False)):
+        try:
+            mod.Device().get_GUIparameter(gui_params(mod, **{"Gate time in s": gate}))
+            check("%.1f s gate accepted" % gate, ok)
+        except ValueError as exc:
+            check("%.1f s gate refused" % gate, not ok, str(exc)[:60])
+            check("  and says to average instead", "average many short" in str(exc))
+
+    print("\n[12d] the dead-time branch check")
+    check("declared as an action", "verify_deadtime_branch" in mod.Device.actions,
+          mod.Device.actions)
+    # type I is monotonic and bounded by 1/tau, so there is no branch to resolve
+    fake_a = FakeLJM()
+    base.ljm = fake_a
+    dev_a = mod.Device()
+    dev_a.get_GUIparameter(gui_params(mod, Channel="A_H8259"))
+    dev_a.handle = 1
+    dev_a.dev_type = "T7"
+    dev_a.infos = {"FIRMWARE_VERSION": 1.0300}
+    dev_a.initialize()
+    dev_a.configure()
+    verdict = dev_a.verify_deadtime_branch()
+    check("declines on a type I channel", "no turnover" in verdict, verdict[:80])
+    check("and does nothing", "Nothing done" in verdict, verdict[-40:])
+    dev_a.unconfigure()
+
+    # the verdict logic, which is what actually reads the branch
+    class G:
+        def __init__(self, m):
+            self.rate_measured = m
+            self.m_tau_max = 0.0
+    v = mod.Device.branch_verdict(G(1e4), G(9e3))       # fell with the flux
+    check("a fall with the flux confirms the principal branch",
+          "Principal branch confirmed" in v, v[:60])
+    v = mod.Device.branch_verdict(G(1e4), G(1.1e4))     # rose as flux fell
+    check("a rise means past the turnover", "SATURATED" in v, v[:60])
+    check("and says every corrected rate is wrong", "wrong" in v)
+    v = mod.Device.branch_verdict(G(1e4), G(1.005e4))   # barely moved
+    check("insensitivity means near the turnover", "NEAR TURNOVER" in v, v[:60])
+    v = mod.Device.branch_verdict(G(0), G(0))
+    check("no counts concludes nothing", "nothing to conclude" in v, v[:60])
+    # it needs a running stream so both gates share settings
+    dev_b = mod.Device()
+    dev_b.get_GUIparameter(gui_params(mod, Channel="B_R7154_590A",
+                                      **{"590A shaping in us": "0.5"}))
+    try:
+        dev_b.verify_deadtime_branch()
+        check("refuses without a configured measurement", False, "no exception")
+    except RuntimeError as exc:
+        check("refuses without a configured measurement", "Configure" in str(exc))
 
     print("\n[13] measure() before configure() is refused, not silently wrong")
     dev4 = mod.Device()

@@ -13,6 +13,8 @@ this file is wrong and should be fixed — the communiques are the authority.
 | [`CLAUDE_CODE_BRIEF.md`](CLAUDE_CODE_BRIEF.md) | Communique 2 — acquisition and correction contract | Governs, except τ and pin choice |
 | [`CLAUDE_CODE_LOOPBACK_TEST.md`](CLAUDE_CODE_LOOPBACK_TEST.md) | Communique 3 — PWM→counter loopback self-test | Governs. Offline maintenance action only |
 | [`CLAUDE_CODE_CHANNELS.md`](CLAUDE_CODE_CHANNELS.md) | Communique 4 — per-channel dead time, as wired | **Governs τ, model, pins, limits** |
+| [`CLAUDE_CODE_MONOTONICITY.md`](CLAUDE_CODE_MONOTONICITY.md) | Communique 5 — the turnover guard, and 9302 specs | **Governs the saturation guard**; supplies real 9302 numbers |
+| [`CLAUDE_CODE_590A.md`](CLAUDE_CODE_590A.md) | Communique 6 — how bad the 590A actually is | **Governs channel B's ceiling and its error budget** |
 | [`analysis/`](analysis/) | Scripts the numbers came from | Reproduces the brief's tables |
 
 ## The parameter set that governs
@@ -26,8 +28,9 @@ Exactly one channel is active at a time. Communique 4 §4.
 | Model | type I (non-paralyzable) | **type II (paralyzable)** |
 | τ min / nom / max | 55 / **67** / 80 ns | 800 / **1100** / 2200 ns |
 | δτ | ±12.5 ns | ±700 ns |
-| 1 % ceiling | ~800 kcps | **~14 kcps** |
-| Hard cap | 1 Mcps | 100 kcps |
+| 1 % ceiling | ~800 kcps | **~10.8 kcps uncorrected** (Communique 6) |
+| Hard cap | 1 Mcps | 100 kcps (nothing defensible above) |
+| Correcting is | worth 4.2x more usable rate | **worth 0.6x -- it hurts** |
 | Loopback clock | Clock**2** | Clock**1** |
 | τ dominated by | the T7's re-arm, not the module | the 590A's shaping |
 
@@ -67,6 +70,121 @@ these were never competing claims, only different states of knowledge about τ.
 Channel A arrives at ±12.5 ns from datasheet reasoning alone (30 ns module pulse
 plus a 25–50 ns T7 re-arm), which is why it lands on the same 800 kcps the
 loopback document promised *after* calibration.
+
+## The gate comes from the scan clock, not from CORE_TIMER
+
+This is the one design choice most likely to be made the wrong way round, so it
+is worth stating plainly. Communique 2 requires:
+
+```python
+dt_s   = scans_per_gate / scan_rate_actual        # the measurement
+dt_chk = ((tic1 - tic0) % 2**32) / 40e6           # only a check
+if abs(dt_chk - dt_s) > 1e-4 * dt_s:
+    flags |= TIMING_FAULT
+```
+
+`CORE_TIMER` has 25 ns resolution against the scan clock's ~20 ppm, so it looks
+like the better source. It is not, because it is a 32-bit counter that wraps
+every 107.4 s: in the *primary* path a missing modulo silently corrupts one gate
+every ~107 s, while in the *check* path the identical bug produces a loud
+spurious `TIMING_FAULT`. Same bug, inverted consequence. Keep it in the scan
+list — two samples per scan buys "the device agrees" rather than "the datasheet
+says" — but never divide by it.
+
+For scale: the timing requirement is ~50 µs out of 0.1 s (500 ppm) and the scan
+clock delivers 20 ppm, a 25× margin, free. The dead-time systematic is 0.1–7 %,
+i.e. **100–1000× larger than the entire timing budget.** Everything expensive
+here is downstream of τ, not of the clock.
+
+Two consequences that are easy to miss:
+
+- **Never difference across a stream stop/start, or any gap of unknown length.**
+  The modulo is only valid if fewer than 2³² true counts elapsed — 71 min at
+  1 Mcps, 12 h at 100 kcps. Inside a running 1 kHz stream that margin is about
+  four million fold, so the modulo is exact; across a pause it is a silent lie.
+  `StreamCounter.start()` therefore drops any carried scans.
+- **Persist the absolute `cnt` and `tic` per gate, not just the differences.**
+  Two extra columns (`counter_abs`, `core_timer_abs`), and they make any wrap,
+  gap or fault diagnosable offline and allow re-binning.
+
+**Never reset either quantity.** `CORE_TIMER` is free-running and read-only, so
+there is nothing to reset. Resetting the *counter* needs `READ_A_AND_RESET` or a
+DIO_EF disable/enable, both of which discard 10–30 µs of live time — a 100–300 ppm
+bias of unknown sign out of a 0.1 s gate, consuming a fifth to a half of the
+entire timing budget, to protect against a modular-subtraction bug that cannot
+occur inside a running stream. If an absolute time anchor is wanted, read a wall
+clock once per sweep point (the host clock, or `RTC_TIME_S` on a T7-Pro with
+firmware ≥ 1.0297) — one read per point, no effect on any gate.
+
+## Channel B: correcting it is worse than not
+
+Communique 6 is the most consequential revision so far, and its second rev
+retracts part of its own first. Two things are true and neither is about knowing
+tau better.
+
+**A dead-time model is the wrong functional form for this chain.** There is a
+pile-up *gain* term — a PMT counting single photons has ~30 % of real
+photoelectrons below the LLD, and two of those inside the peaking time can sum
+*over* threshold, creating a count that would not exist at low rate. It is first
+order in `n·tau` with the **opposite sign** to the loss, so the raw data look
+more linear than the physics is. The coefficient is `(1−eps)²·p_sum`, **not**
+`(1−eps²)·p_sum`: the extra count needs *neither* pulse to clear the LLD alone.
+That is 0.045 at eps = 0.7, roughly 5× smaller than an earlier draft claimed;
+bracketed as `g ∈ [0.03, 0.30]`, nominal 0.15. And past ~0.3 shaped-pulse duty
+the baseline restorer runs out of baseline, making detection efficiency itself
+rate-dependent.
+
+**But the decisive point is asymmetry, not magnitude.** The raw measured rate
+errs *gently*: always low, by roughly `n·tau`, never blowing up. The paralyzable
+inversion errs *violently*, because it diverges as `m·tau → 1/e`. Over-estimating
+tau over-corrects catastrophically; under-estimating it stays small:
+
+| True n | Raw error | Corrected, best tau edge | Corrected, worst tau edge |
+|---|---|---|---|
+| 10 kcps | −0.9 % | −0.1 % | +1.3 % |
+| 60 kcps | −5.4 % | −0.8 % | **+9.3 %** |
+| 100 kcps | −8.8 % | −1.3 % | +18.4 % |
+| 200 kcps | −16.4 % | −2.3 % | **+119 %** |
+
+Where the reported value is 10 % wrong:
+
+| | 10 % error at |
+|---|---|
+| correcting, tau_used = 2.2 µs (band edge) | **64 kcps** |
+| **not correcting at all** | **115 kcps** |
+| correcting, tau known exactly | 290 kcps |
+
+So **as shipped, the correction costs a factor of 0.6.** Break-even needs tau to
+about ±45 %; the band is ±64 %. The pile-up gain barely matters by comparison
+(g = 0 gives 72 kcps against 64 at g = 0.15) — **the tau band is what sets the
+ceiling.** I reproduced all of this from `analysis/budget10b.py`.
+
+What the driver does, per Communique 6 §3.2's explicit instruction:
+
+| | |
+|---|---|
+| Channel B's default `deadtime_model` | **`"none"`** — the tau band is 127 % of nominal, past the 50 % break-even |
+| Every gate flagged | `TAU_BAND_PAST_BREAKEVEN` — factual whether or not the correction was then applied |
+| New advisory column | `loss_expected` — the fraction the raw rate is expected to be low by, from `m·tau·(1−g)`. Bounded, monotonic, and it cannot blow up |
+| Explicit GUI override to `type2` | still honoured; the flag stays, and `correction_factor` shows whether it was applied |
+| Above ~10.8 kcps (1 % uncorrected) | `RESPONSE_NOT_MODELLED` |
+| Duty ≥ 0.3 | `BLR_DEGRADED` |
+| tau floor | never below the 500 ns SCA output width, whatever the shaping |
+
+`loss_expected` tracks the document's raw-error column: 0.28 / 0.93 / 2.73 /
+8.53 % against a documented 0.3 / 0.9 / 2.8 / 8.8 %.
+
+**Only a paralyzable chain can be made worse by correcting.** Type I has no
+divergence, so channel A and the future 9302 chain always benefit — 4.2× and
+7.1× more usable rate respectively. The gate is applied to `type2` only.
+
+**The fix is not a better tau alone, but tau is where the leverage is.** Getting
+δτ/τ from 64 % to 20 % moves the 10 % ceiling from 64 to 174 kcps and makes
+correcting worth doing at all. Either measure an empirical response curve against
+a calibrated attenuator ladder across the whole operating range — which also
+avoids the Lambert-W divergence, since you never extrapolate — or retire the 590A
+for the 9302, which moves the 10 % ceiling to ~6 Mcps, beyond anything else in
+the chain.
 
 ## Things to get right, in order of how badly they bite
 
@@ -123,11 +241,35 @@ if that question ever comes up.
 shaping a required parameter and record it per gate. A silently wrong τ_B by a
 factor of 3 is the likeliest long-term data-quality failure here.
 
-**5. Type II turns over.** Measured rate peaks at `1/(eτ)` — 334 kcps at
-τ = 1.1 µs, 167 kcps at the 2.2 µs worst case — and then *falls*. Above it, one
-measured rate maps to two true rates. Refuse to report, and add a sweep-level
-monotonicity check that raises `SATURATED` when measured rate falls as
-excitation rises.
+**5. Type II turns over, and inference cannot catch it.** Measured rate peaks at
+`1/(eτ)` — 334 kcps at τ = 1.1 µs, 167 kcps at the 2.2 µs worst case — then
+*falls*, so one measured rate maps to two true rates.
+
+Communique 5 rejects the obvious guard. Flagging a decrease versus the previous
+gate fires on noise about half the time for a stationary source: quieting it to
+1 % false positives needs a 3.3σ threshold, which at 10 kcps on 0.1 s gates is a
+**10.4 % decrease** — larger than the drift it was meant to catch. It also fires
+on physics, since the swept variable is usually wavelength, position or delay,
+where the rate legitimately rises and falls; it would trigger on the falling edge
+of every emission peak. And two of the three chains are type I, which is
+monotonic and bounded by `1/τ`, so arming it there is pure false-positive
+generation. What is built instead:
+
+- **Per-gate, passive:** `m_tau_max` as a data column, plus a soft
+  `NEAR_TURNOVER` flag at `m·τ_max ≥ 0.15` — 68 kcps on channel B, where the
+  systematic is already near 7 %. Armed **only** for `type2`.
+- **Active, manual:** the `verify_deadtime_branch` action. It measures, you
+  reduce the flux by a known factor, it measures again. Rate rose ⇒ `SATURATED`.
+  Rate barely moved ⇒ near the turnover. Rate fell ⇒ principal branch confirmed.
+  A positive test; everything else is inference.
+- **Not wired to the sweep drive value**, which would add coupling for a test
+  that is invalid whenever the swept quantity is not monotonic in flux.
+
+**The residual blind spot, stated rather than papered over:** the hard guard uses
+τ_max = 2.2 µs and so fires for any `m ≥ 167 kcps`. Working back up the upper
+branch at τ_nom, the region that escapes detection is **true rates above
+~2.4 Mcps on channel B** — about 24× the 100 kcps cap, and reachable with the
+room lights on. The branch-verification action is the only protection there.
 
 ## Approximations in the published tables
 
@@ -200,9 +342,11 @@ path — its microsecond dead time makes the T7's nanosecond limits irrelevant.
 | Stream, 32-bit reconstruction, gate extraction | `t7_stream.py` | done |
 | Loopback ladders, PWM sequencing, sidecar | [`loopback_selftest.py`](../Logger-LJ_DJW_Counter/loopback_selftest.py) | done |
 | Dead-time correction, exact bands, flags, guards | [`deadtime.py`](../Logger-LJ_DJW_Counter/deadtime.py) | done |
-| Sweep-level monotonicity / `SATURATED` | `deadtime.py` | done |
-| `measure()` on the stream path | [`main.py`](../Logger-LJ_DJW_Counter/main.py) | done |
+| `m_tau_max` column + `NEAR_TURNOVER` soft flag | `deadtime.py` | done |
+| `verify_deadtime_branch` action | `main.py` | done |
 | Loopback self-test as a driver action | `main.py`, `loopback_selftest.py` | done |
+| Absolute `counter_abs` / `core_timer_abs` anchors | `t7_stream.py` | done |
+| `measure()` on the stream path | [`main.py`](../Logger-LJ_DJW_Counter/main.py) | done |
 
 All of it is wired: `measure()` runs on the stream path, and the old
 command-response gate is gone. Nothing has yet run against a real T7.
@@ -236,7 +380,7 @@ the T7 contributing exactly zero.
 | Front end | τ_nom as wired | Model | 1 % ceiling | Provenance |
 |---|---|---|---|---|
 | ORTEC 590A | 1100 ns | type II | 14 kcps | datasheet |
-| ORTEC 9302 | 47 ns raw, 137 ns with a 100 ns one-shot | type I | 800 kcps | **provisional** |
+| ORTEC 9302 | 47 ns raw, 137 ns with a 100 ns one-shot | type I | 700-800 kcps | datasheet (Communique 5) |
 | SRS SR400 | needs a stated output width | type I | 800 kcps | **provisional** |
 
 Only the 590A and H8259 numbers come from the documents. The other two are
