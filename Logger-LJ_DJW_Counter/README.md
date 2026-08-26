@@ -135,22 +135,105 @@ defined entirely by *which two scans get subtracted*. Host timing cannot enter
 the measurement, and nothing is ever reset so there is no blind window.
 Rationale and register-level detail in [docs/](../docs/).
 
-Three modules are in place, with the driver still on the old path for now:
+Four modules are in place, with the driver still on the old path for now:
 
 | Module | Contents |
 |---|---|
-| [`channels.py`](channels.py) | Per-channel dead-time and pin parameters, the 590A shaping scaling, and the derived ceilings and turnover rates |
+| [`channels.py`](channels.py) | Per-channel dead-time and pin parameters, the swappable front ends and τ composition, the 590A shaping scaling, and the derived ceilings and turnover rates |
 | [`t7_stream.py`](t7_stream.py) | Pure arithmetic — 32-bit reconstruction, wrapped differences, gate extraction — plus `StreamCounter`: clock preamble, counter enable with read-back, channel switching, and `eStreamStart`/`eStreamRead` with the LJM module injected so it can be tested against a fake |
+| [`deadtime.py`](deadtime.py) | Type I and type II correction, exact uncertainty bands, the nine per-gate columns, the per-gate guards, and the sweep-level saturation check |
 | [`loopback_selftest.py`](loopback_selftest.py) | PWM→counter loopback: pin/clock validation, the three test ladders, the teardown-and-rebuild PWM sequence, and the JSON calibration sidecar |
 
-All three live here rather than in `Labjack_T_Series_BaseClass.py` deliberately.
+All four live here rather than in `Labjack_T_Series_BaseClass.py` deliberately.
 SweepMe! loads a driver folder as a self-contained unit, so a module at the
 repository root would simply not exist once the folder is copied into the
 `Drivers` directory — and the base class stays byte-identical to upstream and to
 the sibling ADC driver, which is worth keeping true.
 
-Still to come: the dead-time correction layer with its nine per-gate columns, and
-wiring `measure()` onto `StreamCounter`.
+Still to come: wiring `measure()` onto `StreamCounter`.
+
+### Dead-time correction
+
+Nine columns per gate, per the brief: `counts_raw`, `dt_s`, `rate_measured`,
+`tau_used_s`, `correction_factor`, `rate_corrected`, `sigma_stat`, `sigma_sys`,
+`flags`. The raw quantities are always recorded, including when the correction is
+refused, so corrections stay reversible and a refused gate is still a data point.
+
+Three things it does differently from the design tables, deliberately:
+
+- **σ_sys is the exact band**, `0.5·(n_hi − n_lo)` from the actual inversions at
+  τ_min and τ_max — not the linearised `n·δτ`. For type I the two agree exactly.
+  For type II the linear form understates, because `dn/dτ = n²/(1−nτ)` carries an
+  extra factor: at 100 kcps on the 590A it gives 7.0 % where the true band is
+  9.4 %. Both budget tables in the documents use the linear form.
+- **σ_stat uses the raw counts**, `n/√N_raw`. Dead time makes them
+  sub-Poissonian with Fano factor `(1−mτ)²`, and that reduction cancels the
+  correction's variance inflation exactly. Using the corrected counts would
+  understate the error bar by `√(1−mτ)`. Note the derivation is type I; on
+  channel B it is a serviceable approximation, not an identity.
+- **σ_sys is reported separately and must never be summed in quadrature across
+  gates.** It is a scale error, fully correlated along a sweep, and does not
+  average down.
+
+No scipy. Type II needs Lambert W₀, but substituting `u = nτ`, `y = mτ` makes the
+inversion `u·e^(−u) = y` on `[0, 1]`, monotonic, so a bracketed solve does it.
+Agrees with `scipy.special.lambertw` to 5.8e-15 where scipy is importable, and
+round-trips its own forward model to 1.1e-15 everywhere.
+
+The guards, and what each is for:
+
+| Flag | Condition | Behaviour |
+|---|---|---|
+| `LOSS_HIGH` | loss > `warn_loss` (5 %) | reported |
+| `LOSS_OUT_OF_RANGE` | loss > `max_loss` (20 %) | reported, marked unreliable |
+| `TAU_INCONSISTENT` | type I, `m·τ_max ≥ 1` | **refused** — τ or the wiring is wrong |
+| `AMBIGUOUS` | type II, `m·τ_max ≥ 1/e` | **refused** — past the turnover, `m` is double-valued |
+| `RATE_ABOVE_CAP` | above the front end's documented cap | reported |
+| `PROVISIONAL_TAU` | front end not datasheet-confirmed | reported |
+| `SATURATED` | sweep-level: measured rate fell as drive rose | reported on the whole tail |
+
+`AMBIGUOUS` guards on **τ_max**, not τ_nom, so a rate already ambiguous under a
+plausible τ is caught rather than let through. `SATURATED` exists because past
+the turnover every individual gate looks perfectly healthy — the failure is only
+visible across a sweep, and it is the one most likely to produce
+plausible-looking but wrong data.
+
+### Swappable front ends
+
+Channel B's electronics are expected to change. τ is composed rather than
+tabulated: `τ = max(front-end τ, presented_width + T7 rearm)`, bound by bound,
+with the model type following the dominant stage. The rule is validated by
+reproducing both documented channels without being told their answers.
+
+| Front end | τ_nom | Model | 1 % ceiling | Provenance |
+|---|---|---|---|---|
+| ORTEC 590A | 1100 ns | type II | 14 kcps | datasheet |
+| ORTEC 9302 | 47 ns raw, 137 ns with a 100 ns one-shot | type I | 800 kcps | **provisional** |
+| SRS SR400 | needs a stated output width | type I | 800 kcps | **provisional** |
+
+The two provisional entries need `allow_provisional=True` and flag every gate
+`PROVISIONAL_TAU`. **Confirm their numbers against the datasheets before
+trusting a corrected rate.**
+
+Two 9302 problems that hold whatever its τ turns out to be, and that no
+correction can repair — both are configuration errors:
+
+- Fast-negative NIM (−0.8 V into 50 Ω) never crosses the T7's ~2.1 V threshold.
+  A NIM→TTL converter is required.
+- A ~10 ns output is far below the T7's 25–50 ns countable width. A pulse
+  stretcher is required; a non-retriggerable 74HC221 at ~100 ns also makes the
+  stage type I by construction.
+
+`resolve()` keeps these separate — `presented_width_s` for a stretcher,
+`presented_amplitude_v` for a converter — because fitting one does not imply the
+other.
+
+**The SR400 is a different architecture, not a different τ.** It is a complete
+gated counter with its own discriminators and timebase, read over GPIB/RS-232.
+Feeding it into the T7 counter makes the T7 the limiting stage and throws the
+instrument's advantage away; if it arrives, read its counter directly, which is a
+separate driver. It is selectable so the wiring can be modelled, and is flagged
+`FRONTEND_HAS_OWN_COUNTER`.
 
 ### Two channels, one at a time
 
@@ -241,11 +324,16 @@ records writes and serves synthetic scans.
 python tests/test_load_source_shim.py
 python tests/test_driver_loads.py
 python tests/test_channels.py
+python tests/test_frontends.py
 python tests/test_t7_stream.py
+python tests/test_deadtime.py
 python tests/test_loopback_selftest.py
 ```
 
-8, 27, 59, 86 and 104 checks. Between them: the `load_source` shim on both
+8, 27, 59, 67, 86, 104 and 104 checks. `test_deadtime.py` additionally
+cross-checks the scipy-free inversion against `scipy.special.lambertw` when scipy
+is importable, and skips that one check when it is not. Between them: the
+`load_source` shim on both
 pysweepme generations; module loading; every GUI field; unit labelling in both
 modes; the `CIO`→`DIO` translation leaving columns alone; the Hz arithmetic;
 every per-channel τ, model, pin and clock asserted against Communique 4, with
@@ -256,8 +344,12 @@ successive reads; timing fault and dummy-sample detection; the clock preamble
 ordering and the read-back that catches a silent clock conflict; the channel
 switch tearing down the outgoing counter and discarding straddling gates; the
 counter and PWM register orderings that throw if written wrong; the ladder values
-checked against the tables in `docs/CLAUDE_CODE_LOOPBACK_TEST.md`; and the
-sidecar's refusal to seed τ from a run whose device, pins or cable differ.
+checked against the tables in `docs/CLAUDE_CODE_LOOPBACK_TEST.md`; the sidecar's
+refusal to seed τ from a run whose device, pins or cable differ; both channels'
+full budget tables from Communique 4 recomputed row by row; the paralyzable
+inversion round-tripped and cross-checked; every guard and refusal, including
+that the raw columns survive a refusal; the τ composition rule reproducing both
+documented channels; and each front end's T7 incompatibilities.
 
 Not covered: anything that talks to a LabJack. `connect()`, the real
 `read_counter_pins()`, `eStreamStart` onward, and every EF register access need

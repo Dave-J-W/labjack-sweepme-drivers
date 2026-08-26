@@ -84,14 +84,19 @@ python Logger-LJ_ADC_DJW/tests/test_load_source_shim.py
 python Logger-LJ_ADC_DJW/tests/test_driver_loads.py
 python Logger-LJ_DJW_Counter/tests/test_load_source_shim.py
 python Logger-LJ_DJW_Counter/tests/test_driver_loads.py
+python Logger-LJ_DJW_Counter/tests/test_channels.py
+python Logger-LJ_DJW_Counter/tests/test_frontends.py
 python Logger-LJ_DJW_Counter/tests/test_t7_stream.py
+python Logger-LJ_DJW_Counter/tests/test_deadtime.py
 python Logger-LJ_DJW_Counter/tests/test_loopback_selftest.py
 ```
 
 Between them: module loading and the `load_source` shim on both pysweepme
 generations, GUI-parameter parsing and unit labelling, 32-bit reconstruction and
-rollover, gate extraction, and the register orderings that throw if written
-wrong.
+rollover, gate extraction, the register orderings that throw if written wrong,
+both channels' dead-time budgets recomputed from the design documents, the
+paralyzable inversion round-tripped and cross-checked against scipy where it is
+available, and every correction guard including the two that refuse to report.
 
 They do **not** cover anything that talks to a device — `connect()`,
 `configure()`, `measure()`, `eStreamStart` onward, and every EF register access

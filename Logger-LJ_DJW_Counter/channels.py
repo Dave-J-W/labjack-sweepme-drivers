@@ -70,6 +70,205 @@ CHANNELS = {
 
 DEFAULT_CHANNEL = "A_H8259"
 
+# --- swappable front ends ---------------------------------------------------
+
+# Channel B's electronics are expected to change: 590A now, an ORTEC 9302
+# amplifier-discriminator later, a Stanford SR400 after that. Each has its own
+# dead time, its own output level, and -- in the SR400's case -- its own counter,
+# so a swap is not just a different tau.
+#
+# provenance is load-bearing. Only the 590A and H8259 numbers come from the
+# documents; the other two are reasoned placeholders and are marked so. Resolving
+# a provisional front end requires asking for it explicitly, and every gate
+# measured through one is flagged, so data taken on an unconfirmed tau is
+# self-identifying rather than quietly indistinguishable.
+
+# T7 logic-high threshold is ~2.1 V typical on 3.3 V logic, 5 V tolerant.
+T7_INPUT_HIGH_THRESHOLD_V = 2.1
+T7_INPUT_TOLERANCE_V = 5.0
+
+# The T7's own re-arm interval before it will register another edge. Unpublished;
+# this is the estimate from Communique 2's budget and the loopback test exists to
+# replace it with a measurement.
+T7_REARM_MIN_S = 25e-9
+T7_REARM_NOM_S = 37e-9
+T7_REARM_MAX_S = 50e-9
+
+FRONTENDS = {
+    "ORTEC_590A": {
+        "label": "ORTEC 590A amplifier + timing SCA",
+        "provenance": "datasheet",
+        # tau is the amplifier's pile-up window: peaking time ~= 2.2 x shaping.
+        "own_tau_min_s": 0.8e-6,
+        "own_tau_nom_s": 1.1e-6,
+        "own_tau_max_s": 2.2e-6,
+        "own_model": "type2",           # pile-up in an active filter extends
+        "output_width_s": 500e-9,       # SCA output, NIM standard +5 V
+        "output_kind": "nim_positive",
+        "output_amplitude_v": 5.0,
+        "counts_internally": False,
+        "shaping_scalable": True,
+        # well below the 334 kcps turnover at tau_nom
+        "max_rate_cps": 1.0e5,
+        "notes": (
+            "Pile-up in the shaping amplifier sets tau, and it extends, so this "
+            "front end is paralyzable and turns over. The 500 ns SCA output is "
+            "subsumed: survivors are already >800 ns apart. +5 V clears the T7 "
+            "threshold comfortably."
+        ),
+    },
+    "ORTEC_9302": {
+        "label": "ORTEC 9302 amplifier-discriminator",
+        "provenance": "provisional",
+        # A fast amp-discriminator, so its own pair resolution is nanoseconds and
+        # the T7 will dominate -- which is the point of the swap. The bounds are
+        # deliberately wide pending the datasheet.
+        "own_tau_min_s": 5e-9,
+        "own_tau_nom_s": 10e-9,
+        "own_tau_max_s": 20e-9,
+        "own_model": "type2",
+        "output_width_s": 10e-9,
+        "output_kind": "nim_fast_negative",
+        "output_amplitude_v": -0.8,
+        "counts_internally": False,
+        "shaping_scalable": False,
+        # no turnover once the T7 stage dominates, so the cap is set by loss and
+        # accuracy rather than by ambiguity -- same regime as channel A
+        "max_rate_cps": 1.0e6,
+        "notes": (
+            "PROVISIONAL -- confirm pulse-pair resolution and output width against "
+            "the datasheet before trusting a corrected rate. Two structural "
+            "problems regardless of the numbers: fast-negative NIM (-0.8 V into "
+            "50 ohm) never crosses the T7's ~2.1 V high threshold, so a NIM->TTL "
+            "converter is required; and a ~10 ns output is far below the T7's "
+            "25-50 ns countable width, so a pulse stretcher is required too. A "
+            "non-retriggerable 74HC221 one-shot at ~100 ns solves both the width "
+            "and the model type at once."
+        ),
+    },
+    "SRS_SR400": {
+        "label": "Stanford Research SR400 gated photon counter",
+        "provenance": "provisional",
+        "own_tau_min_s": 5e-9,
+        "own_tau_nom_s": 10e-9,
+        "own_tau_max_s": 20e-9,
+        "own_model": "type2",
+        "output_width_s": None,         # depends on which output is used
+        "output_kind": "unknown",
+        "output_amplitude_v": None,
+        "counts_internally": True,
+        "shaping_scalable": False,
+        "max_rate_cps": 1.0e6,
+        "notes": (
+            "PROVISIONAL, and a different architecture rather than a different "
+            "tau. The SR400 is a complete two-channel gated counter with its own "
+            "discriminators, gate and timebase, read over GPIB/RS-232. Feeding "
+            "its output into the T7 counter puts the T7's 25-50 ns re-arm in "
+            "series with a front end whose own resolution is nanoseconds, so the "
+            "T7 becomes the limiting stage and the SR400's advantage is thrown "
+            "away. If this instrument arrives, read its counter directly instead "
+            "-- that is a separate driver, not a parameter change here. Confirm "
+            "output level and width from the manual before wiring anything to a "
+            "T7 input."
+        ),
+    },
+}
+
+DEFAULT_FRONTEND = {"A_H8259": None, "B_R7154_590A": "ORTEC_590A"}
+
+
+def frontend_names():
+    return sorted(FRONTENDS)
+
+
+def get_frontend(name):
+    try:
+        spec = FRONTENDS[name]
+    except KeyError:
+        msg = "unknown front end %r; known: %s" % (name, frontend_names())
+        raise ChannelError(msg) from None
+    out = dict(spec)
+    out["name"] = name
+    return out
+
+
+def t7_input_compatible(frontend):
+    """Whether this front end's output can drive a T7 digital input directly.
+
+    Returns (ok, reasons). Two independent ways to fail: an amplitude that never
+    crosses the ~2.1 V threshold, and a pulse too narrow for the counter to
+    register. Both produce width- or amplitude-dependent loss that no dead-time
+    model describes, so they have to be caught in configuration rather than
+    corrected for afterwards.
+    """
+    reasons = []
+    amp = frontend.get("output_amplitude_v")
+    if amp is None:
+        reasons.append("output amplitude unknown -- confirm from the manual")
+    else:
+        if amp < T7_INPUT_HIGH_THRESHOLD_V:
+            reasons.append(
+                "output %+.1f V never crosses the T7's ~%.1f V high threshold; a "
+                "NIM->TTL converter is required" % (amp, T7_INPUT_HIGH_THRESHOLD_V)
+            )
+        if amp > T7_INPUT_TOLERANCE_V:
+            reasons.append("output %+.1f V exceeds the T7's %.1f V tolerance"
+                           % (amp, T7_INPUT_TOLERANCE_V))
+
+    width = frontend.get("output_width_s")
+    if width is None:
+        reasons.append("output width unknown -- confirm from the manual")
+    elif width < T7_REARM_MAX_S:
+        reasons.append(
+            "output %.0f ns is below the T7's %.0f ns worst-case countable width; a "
+            "pulse stretcher is required" % (width * 1e9, T7_REARM_MAX_S * 1e9)
+        )
+    return (not reasons), reasons
+
+
+def compose_tau(own_tau_s, own_model, presented_width_s,
+                rearm_s=(T7_REARM_MIN_S, T7_REARM_NOM_S, T7_REARM_MAX_S)):
+    """Combine a front end's dead time with the T7 counting stage.
+
+    Series dead times do not add: the longer stage dominates and the shorter
+    contributes nothing. The T7 stage's own dead time is the presented pulse
+    width *plus* its re-arm interval, because it cannot see a new edge until the
+    current pulse has gone low and the re-arm has elapsed.
+
+    So tau_total = max(front end's own tau, presented_width + rearm), taken
+    bound by bound, and the model type follows whichever stage wins.
+
+    This reproduces both documented channels, which is the check that it is the
+    right rule:
+
+      * H8259: own 35 ns vs 30 ns + [25, 50] -> the T7 stage wins, [55, 80] ns
+        nominal 67, type I -- and the module's paralyzable 35 ns is subsumed.
+      * 590A: own [800, 2200] ns vs 500 ns + [25, 50] -> the amplifier wins, so
+        tau is unchanged and the T7 contributes exactly zero, type II.
+    """
+    lo_own, nom_own, hi_own = own_tau_s
+    lo_re, nom_re, hi_re = rearm_s
+    if presented_width_s is None:
+        msg = "presented pulse width is unknown, so tau cannot be composed"
+        raise ChannelError(msg)
+
+    t7_lo = presented_width_s + lo_re
+    t7_nom = presented_width_s + nom_re
+    t7_hi = presented_width_s + hi_re
+
+    # decide the dominant stage on the nominal, so the model type and the bounds
+    # describe one physical picture rather than a mix of two
+    t7_dominates = t7_nom >= nom_own
+    return {
+        "tau_min_s": max(lo_own, t7_lo),
+        "tau_nom_s": max(nom_own, t7_nom),
+        "tau_max_s": max(hi_own, t7_hi),
+        # the T7's blanking is a fixed digital interval, so when it dominates the
+        # composite is non-paralyzable whatever the front end does
+        "deadtime_model": "type1" if t7_dominates else own_model,
+        "dominant_stage": "t7_counter" if t7_dominates else "frontend",
+    }
+
 # Note the inversion, which is easy to get backwards: the counter on CIO0 is
 # tested with Clock2, and CIO1 with Clock1, because each counter is blocked by
 # the *other* 16-bit clock.
@@ -141,29 +340,111 @@ def tau_for_shaping(shaping_us):
     }
 
 
-def resolve(name, shaping_us=None):
-    """Channel parameters with any setting-dependent values applied.
+def resolve(name, shaping_us=None, frontend=None, allow_provisional=False,
+            presented_width_s=None, presented_amplitude_v=None):
+    """Channel parameters with the front end and any settings applied.
 
-    shaping_us is required for channel B and rejected for channel A, so a
-    mis-set shaping cannot pass silently as a default.
+    frontend selects channel B's electronics; it defaults to the 590A that is
+    installed now. shaping_us is required when the front end has a shaping
+    control and rejected when it does not, so a mis-set shaping cannot pass
+    silently as a default.
+
+    allow_provisional must be set to use a front end whose dead time has not been
+    confirmed against its datasheet. Every spec resolved that way carries
+    PROVISIONAL_TAU in config_flags, so the gates measured through it stay
+    identifiable in the data.
+
+    presented_width_s and presented_amplitude_v override what the T7 actually
+    sees at its pin, rather than what the front end emits. Use them to describe
+    interposed hardware -- a pulse stretcher, a NIM->TTL converter -- or a value
+    read off a manual that this table does not yet have. They are separate
+    because the two fixes are separate: a one-shot solves the width, a converter
+    solves the level, and fitting one does not imply the other.
     """
     spec = get_channel(name)
-    needs_shaping = "590A_shaping_us" in (spec.get("requires") or {})
+    fe_name = frontend if frontend is not None else DEFAULT_FRONTEND.get(name)
 
-    if needs_shaping:
+    if fe_name is None:
+        # channel A: the detector module is the front end, and Communique 4 gives
+        # its composed tau directly
+        if shaping_us is not None:
+            msg = "channel %s has no shaping amplifier; shaping_us does not apply" % name
+            raise ChannelError(msg)
+        if presented_width_s is not None:
+            msg = ("channel %s has no selectable front end; to model a pulse "
+                   "stretcher use compose_tau() directly" % name)
+            raise ChannelError(msg)
+        spec["frontend"] = None
+        spec["config_flags"] = ()
+        _validate(spec)
+        return spec
+
+    fe = get_frontend(fe_name)
+    provisional = fe["provenance"] != "datasheet"
+    if provisional and not allow_provisional:
+        msg = ("front end %s has provisional dead-time parameters that have not been "
+               "confirmed against its datasheet. Pass allow_provisional=True to use "
+               "it anyway; every gate will be flagged PROVISIONAL_TAU. %s"
+               % (fe_name, fe["notes"]))
+        raise ChannelError(msg)
+
+    spec["frontend"] = fe_name
+    spec["frontend_label"] = fe["label"]
+    spec["tau_provenance"] = fe["provenance"]
+
+    own = (fe["own_tau_min_s"], fe["own_tau_nom_s"], fe["own_tau_max_s"])
+    width = presented_width_s if presented_width_s is not None else fe["output_width_s"]
+
+    if fe["shaping_scalable"]:
         if shaping_us is None:
-            msg = ("channel %s needs the 590A shaping time: tau scales with it "
-                   "(tau ~= 2.2 x shaping), so it cannot be defaulted" % name)
+            msg = ("front end %s needs its shaping time: tau scales with it "
+                   "(tau ~= %.1f x shaping), so it cannot be defaulted"
+                   % (fe_name, SHAPING_TO_PEAKING))
             raise ChannelError(msg)
         if shaping_us not in SELECTABLE_SHAPING_US:
-            msg = ("590A shaping %r us is not a selectable setting; the switch offers %s"
+            msg = ("shaping %r us is not a selectable setting; the switch offers %s"
                    % (shaping_us, list(SELECTABLE_SHAPING_US)))
             raise ChannelError(msg)
-        spec.update(tau_for_shaping(shaping_us))
+        scaled = tau_for_shaping(shaping_us)
+        spec.update(scaled)
         spec["shaping_us"] = shaping_us
+        own = (scaled["tau_min_s"], scaled["tau_nom_s"], scaled["tau_max_s"])
     elif shaping_us is not None:
-        msg = "channel %s has no shaping amplifier; shaping_us does not apply" % name
+        msg = "front end %s has no shaping control; shaping_us does not apply" % fe_name
         raise ChannelError(msg)
+
+    if width is None:
+        msg = ("front end %s does not state the pulse width it presents to the "
+               "counter, so tau cannot be composed. Supply presented_width_s from "
+               "the manual, or from the stretcher you have fitted. %s"
+               % (fe_name, fe["notes"]))
+        raise ChannelError(msg)
+
+    composed = compose_tau(own, fe["own_model"], width)
+    spec.update(composed)
+    spec["presented_width_s"] = width
+
+    # the cap's justification is front-end specific: the 590A's 100 kcps was set
+    # by its turnover, which a type I front end does not have at all
+    if fe.get("max_rate_cps"):
+        spec["max_rate_cps"] = fe["max_rate_cps"]
+
+    amplitude = (presented_amplitude_v if presented_amplitude_v is not None
+                 else fe["output_amplitude_v"])
+    spec["presented_amplitude_v"] = amplitude
+    ok, problems = t7_input_compatible(
+        dict(fe, output_width_s=width, output_amplitude_v=amplitude))
+    spec["t7_input_ok"] = ok
+    spec["t7_input_problems"] = problems
+
+    flags = []
+    if provisional:
+        flags.append("PROVISIONAL_TAU")
+    if not ok:
+        flags.append("FRONTEND_INCOMPATIBLE")
+    if fe["counts_internally"]:
+        flags.append("FRONTEND_HAS_OWN_COUNTER")
+    spec["config_flags"] = tuple(flags)
 
     _validate(spec)
     return spec

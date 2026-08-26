@@ -171,21 +171,85 @@ path — its microsecond dead time makes the T7's nanosecond limits irrelevant.
 | Piece | Where | State |
 |---|---|---|
 | Per-channel parameters | [`channels.py`](../Logger-LJ_DJW_Counter/channels.py) | done |
+| Swappable front ends, τ composition | `channels.py` | done |
 | Clock preamble, counter enable + read-back verify | [`t7_stream.py`](../Logger-LJ_DJW_Counter/t7_stream.py) | done |
 | Stream, 32-bit reconstruction, gate extraction | `t7_stream.py` | done |
 | Loopback ladders, PWM sequencing, sidecar | [`loopback_selftest.py`](../Logger-LJ_DJW_Counter/loopback_selftest.py) | done |
-| Dead-time correction, flags, guards | — | **next** |
+| Dead-time correction, exact bands, flags, guards | [`deadtime.py`](../Logger-LJ_DJW_Counter/deadtime.py) | done |
+| Sweep-level monotonicity / `SATURATED` | `deadtime.py` | done |
 | `measure()` on the stream path | `main.py` | **next** |
-| Sweep-level monotonicity / `SATURATED` | — | next |
 
 `measure()` is still on the old command-response path.
 
-One dependency note for the correction layer. Type II inversion needs Lambert
-W₀, and `deadtime_model.py` reaches for `scipy.special.lambertw`. **Do not carry
-that dependency into the driver** — SweepMe! does not ship scipy, and the scipy
-in this machine's base conda environment is already ABI-broken against its numpy.
-It is also unnecessary: substituting `u = nτ`, `y = mτ` turns the inversion into
-`u·e^(−u) = y` on `u ∈ [0, 1]`, where the left side increases monotonically from
-0 to 1/e. A safeguarded Newton iteration on that interval is a dozen lines, has
-no dependencies, and can be checked against `scipy` in a test environment rather
-than at runtime.
+The correction layer carries **no scipy dependency**, as anticipated. Type II
+needs Lambert W₀, but substituting `u = nτ`, `y = mτ` turns the inversion into
+`u·e^(−u) = y` on `u ∈ [0, 1]`, monotonic from 0 to 1/e, so a bracketed solve
+suffices. It agrees with `scipy.special.lambertw` to 5.8e-15 where scipy is
+importable, and round-trips its own forward model to 1.1e-15 everywhere. Worth
+keeping: `deadtime_model.py` in `analysis/` still imports scipy, and the scipy in
+this machine's base conda environment is ABI-broken against its numpy — a runtime
+dependency on it would have been a live failure, not a hypothetical one.
+
+## Swappable front ends on channel B
+
+The 590A is expected to be replaced by an ORTEC 9302, and later a Stanford
+SR400. `channels.FRONTENDS` holds each, and τ is *composed* rather than tabulated:
+
+> Series dead times do not add — the longer stage dominates and the shorter
+> contributes nothing. The T7 stage's own dead time is the presented pulse width
+> **plus** its re-arm, because it cannot see a new edge until the current pulse
+> has gone low and the re-arm has elapsed. So
+> `τ = max(front-end τ, presented_width + rearm)`, bound by bound, and the model
+> type follows whichever stage wins.
+
+That rule is not asserted, it is *checked*: it reproduces both documented
+channels without being told their answers — H8259 gives [55, 80] ns nominal 67
+and flips to type I, 590A gives [800, 2200] ns unchanged and stays type II with
+the T7 contributing exactly zero.
+
+| Front end | τ_nom as wired | Model | 1 % ceiling | Provenance |
+|---|---|---|---|---|
+| ORTEC 590A | 1100 ns | type II | 14 kcps | datasheet |
+| ORTEC 9302 | 47 ns raw, 137 ns with a 100 ns one-shot | type I | 800 kcps | **provisional** |
+| SRS SR400 | needs a stated output width | type I | 800 kcps | **provisional** |
+
+Only the 590A and H8259 numbers come from the documents. The other two are
+reasoned placeholders: resolving them requires `allow_provisional=True`, and
+every gate measured through one carries `PROVISIONAL_TAU`, so data taken on an
+unconfirmed τ stays identifiable rather than silently mixed in.
+
+Two things about the 9302 hold regardless of its numbers, and both are
+configuration errors rather than things a correction can repair:
+
+- **Fast-negative NIM (−0.8 V into 50 Ω) never crosses the T7's ~2.1 V
+  threshold.** A NIM→TTL converter is required. The spec's §3.1 already says
+  this in general; it applies here specifically.
+- **A ~10 ns output is far below the T7's 25–50 ns countable width.** A pulse
+  stretcher is required. A non-retriggerable 74HC221 at ~100 ns also makes the
+  stage type I by construction.
+
+These are separate fixes and `resolve()` keeps them separate —
+`presented_width_s` for a stretcher, `presented_amplitude_v` for a converter —
+because fitting one does not imply the other.
+
+**The SR400 is a different architecture, not a different τ.** It is a complete
+two-channel gated counter with its own discriminators, gate and timebase, read
+over GPIB/RS-232. Feeding its output into the T7 counter puts the T7's 25–50 ns
+re-arm in series with a front end whose own resolution is nanoseconds, so the T7
+becomes the limiting stage and the instrument's advantage is discarded. If it
+arrives, read its counter directly — that is a separate driver, not a parameter
+change here. It is selectable so the wiring can be modelled, and it is flagged
+`FRONTEND_HAS_OWN_COUNTER` when used that way.
+
+### A τ figure in Communique 4 that does not follow from its own rule
+
+§1.3 says that inserting a ~100 ns one-shot makes `τ_A ≈ 110 ns`. But §2.2
+composes channel A as `30 ns + [25, 50] ns = [55, 80] ns`, nominal 67 — i.e.
+exactly `W + rearm` with a 37 ns nominal re-arm. Applying that same rule to
+`W = 100 ns` gives **137 ns**, not 110. Communique 2's older budget
+(`W + 73 ns`) would give 173. Three figures for one configuration.
+
+The implementation uses the rule that reproduces both documented channels
+exactly, so it reports 137 ns (bounds 125–150). If 110 is right, the re-arm
+nominal in `channels.T7_REARM_NOM_S` is what needs changing, and channel A's
+documented 67 ns would move with it.
