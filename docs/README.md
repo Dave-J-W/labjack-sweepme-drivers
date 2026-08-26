@@ -15,6 +15,7 @@ this file is wrong and should be fixed — the communiques are the authority.
 | [`CLAUDE_CODE_CHANNELS.md`](CLAUDE_CODE_CHANNELS.md) | Communique 4 — per-channel dead time, as wired | **Governs τ, model, pins, limits** |
 | [`CLAUDE_CODE_MONOTONICITY.md`](CLAUDE_CODE_MONOTONICITY.md) | Communique 5 — the turnover guard, and 9302 specs | **Governs the saturation guard**; supplies real 9302 numbers |
 | [`CLAUDE_CODE_590A.md`](CLAUDE_CODE_590A.md) | Communique 6 — how bad the 590A actually is | **Governs channel B's ceiling and its error budget** |
+| [`CLAUDE_CODE_LABJACK_LIMITS.md`](CLAUDE_CODE_LABJACK_LIMITS.md) | Communique 7 — what the T7 itself costs on channel A | Confirms the shipped channel A numbers; revises what the loopback is worth |
 | [`analysis/`](analysis/) | Scripts the numbers came from | Reproduces the brief's tables |
 
 ## The parameter set that governs
@@ -231,11 +232,19 @@ Channel A is reported working with the 560 Ω termination above, so this is take
 as resolved and the width ladders are **not** run by default — the self-test's
 default scope validates the acquisition chain only.
 
-Worth keeping in mind, once, in case a rate ever looks low: "counts appear at
-plausible rates" and "counts are *complete*" are different claims. A partial
-width-dependent loss still produces plausible counts; distinguishing them needs
-either Test 5 or an independent reference. The full ladder scope is still there
-if that question ever comes up.
+I earlier flagged that "counts appear at plausible rates" and "counts are
+*complete*" are different claims. Communique 7 §6 narrows that usefully for
+channel A: because the H8259 emits a fixed-amplitude, fixed-width digital pulse,
+there is no mechanism for a partial width-dependent deficit — it either counts or
+it does not. So the caution was overstated in that direction.
+
+The genuinely *silent* failure on this channel is the opposite sign: **double
+counting from ringing**, which adds counts in proportion to rate and looks like
+negative dead time. A 50 Ω back-matched source into a high-impedance far end
+should not produce it, but a T-connector, a mismatched cable, or a 50 Ω
+terminator at the T7 would. It cannot be represented by any correction model, so
+check for a super-linear response against an attenuator rather than trying to
+fit it. The loopback's extra-edge check covers the T7 side of this.
 
 **4. τ_B tracks the 590A shaping switch.** `τ_B ≈ 2.2 × shaping`. Make the
 shaping a required parameter and record it per gate. A silently wrong τ_B by a
@@ -271,6 +280,29 @@ branch at τ_nom, the region that escapes detection is **true rates above
 ~2.4 Mcps on channel B** — about 24× the 100 kcps cap, and reachable with the
 room lights on. The branch-verification action is the only protection there.
 
+## What the T7 does not limit
+
+Communique 7 §5 confirms four assumptions this design rests on, which is worth
+recording because they are the things that get worried about first:
+
+- **CPU per edge: zero.** The high-speed counter is hardware. The 70 k / 20 k
+  edges-per-second ceiling belongs to the *interrupt* counter (`DIO_EF_INDEX = 8`),
+  which this design deliberately does not use.
+- **Stream load: irrelevant, and rate-independent.** Four samples per scan at
+  1 kHz is 4 ksamples/s of a 100 ksamples/s budget, and it does not scale with
+  count rate at all.
+- **The 32-bit wrap is not a rate limit.** 72 min at 1 Mcps, 4.8 min even at the
+  14.9 Mcps counter asymptote, sampled every 1 ms — the modular difference is
+  never ambiguous *inside a running stream*. (Across a stop/start it is, which is
+  why `start()` drops carried scans.)
+- **Gate timing at 20 ppm** is three orders of magnitude below the dead-time
+  error. Counts per gate are exact in float64 (94 k at 1 Mcps).
+
+Channel A's δτ is worth one more line: **all ±12.5 ns of it is the T7's unknown
+re-arm.** The module's own 35 ns pulse-pair resolution is subsumed by the
+composite 55–80 ns, so its datasheet uncertainty does not propagate. Every part
+of channel A's post-correction error is the LabJack's.
+
 ## Approximations in the published tables
 
 **Channel B's `sys` column is linearised, and understates.** Both budget tables
@@ -305,13 +337,35 @@ Its stated benefit is δτ ±32 → ±13 ns. But channel A is *already* at ±12.
 from datasheet reasoning, so there is little τ left to win there — and channel B
 is dominated by the amplifier, which the loopback cannot see at all.
 
-Its actual value would have been **`min_high`** — whether the H8259's 30 ns
-pulses get counted at all. Channel A is reported working, so that is treated as
-settled and the width ladders are off by default. What remains genuinely useful
-is the acquisition-chain validation: the plumbing, gate-scaling and rollover
-tests check the counter enable, the 32-bit reconstruction, `scans_per_gate` and
-the modular difference against a count known exactly from the crystal. That is
-the default scope, and it takes about five seconds.
+Two things, and I had the second one wrong.
+
+**`min_high`** — whether the H8259's 30 ns pulses get counted at all. Channel A
+is reported working, so that is treated as settled and the width ladders are off
+by default. Communique 7 §6 adds a reassurance: this mode fails *loudly*. The
+H8259 output is fixed-amplitude and fixed-width, so there is no pulse-to-pulse
+variation to produce a partial, plausible-looking deficit — either the
+synchroniser clears or it does not, and the symptom is counts near zero.
+
+**Pinning the T7's re-arm time, which is worth ~4×.** I previously wrote that
+channel A is already at δτ = ±12.5 ns from datasheet reasoning so there was
+little τ left to win. That was wrong. Communique 7 §3 shows *all* of that ±12.5 ns
+is the T7's unknown re-arm — the module's own 35 ns is entirely subsumed, so its
+datasheet uncertainty does not propagate at all. Pin the re-arm to ±3 ns and the
+1 % ceiling moves from 800 kcps to **3.3 Mcps**, at which point the H8259's own
+2.5 Mcps linearity spec takes over and the LabJack stops being the limit at any
+reachable rate.
+
+One caveat on that, because the two documents pull against each other:
+Communique 3's `recommend_tau()` keeps `tau_min` at the 25 ns synchroniser floor
+while `tau_max` takes the measurement, so **that formula can never yield δτ below
+12.5 ns.** Reaching ±3 ns needs Test 8 — the capacitor-loading fit that separates
+the synchroniser from the RC and gives a real number rather than an upper bound —
+not Test 5 or 6 alone. If the 4× matters, Test 8 is the one to run.
+
+Beyond that the acquisition-chain validation stands on its own: plumbing, gate
+scaling and rollover check the counter enable, the 32-bit reconstruction,
+`scans_per_gate` and the modular difference against a count the crystal fixes
+exactly. That is the default scope, about five seconds.
 
 There is also a contingency in the `min_low` half. `tau_max` uses the measured
 re-arm time while `tau_min` keeps the 25 ns synchroniser floor — correct, because

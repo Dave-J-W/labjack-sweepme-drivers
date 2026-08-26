@@ -47,6 +47,14 @@ CHANNELS = {
         # terminator would give exactly 2.0 V, just *under* threshold, which is
         # the configuration Communique 4 warns against. 560 ohm keeps most of the
         # amplitude while damping the line better than leaving it open.
+        # Communique 7: all of this channel's delta_tau -- the full +/-12.5 ns --
+        # is the T7's unknown re-arm. The module's own 35 ns pulse-pair resolution
+        # is subsumed by the composite 55-80 ns, so its datasheet uncertainty does
+        # not propagate at all. Every part of channel A's post-correction error is
+        # the LabJack's, which is why measuring the re-arm is worth ~4x: pinned to
+        # +/-3 ns, the 1 % ceiling moves from 800 kcps to 3.3 Mcps and the H8259's
+        # own 2.5 Mcps linearity spec becomes the binding constraint instead.
+        "delta_tau_source": "T7 counter re-arm, unmeasured",
         "termination_ohm": 560,
         "notes": (
             "tau dominated by the T7 re-arm, not the module. Module PPR 35 ns "

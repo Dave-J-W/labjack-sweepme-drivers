@@ -79,6 +79,25 @@ check("B capped at 100 kcps", b["max_rate_cps"] == 1.0e5, b["max_rate_cps"])
 print("\n[3] delta tau, which is what sets the ceiling")
 check("A delta tau = 12.5 ns", close(ch.delta_tau(a), 12.5e-9), ch.delta_tau(a))
 check("B delta tau = 700 ns", close(ch.delta_tau(b), 700e-9), ch.delta_tau(b))
+# Communique 7: all of channel A's band is the T7's re-arm. The module's own
+# 35 ns pulse-pair resolution is subsumed by the composite 55-80 ns, so its
+# datasheet uncertainty does not propagate.
+check("A's band is attributed to the T7, not the module",
+      "re-arm" in a["delta_tau_source"], a.get("delta_tau_source"))
+check("and it is exactly the re-arm spread",
+      close(ch.delta_tau(a), (ch.T7_REARM_MAX_S - ch.T7_REARM_MIN_S) / 2),
+      (ch.delta_tau(a), (ch.T7_REARM_MAX_S - ch.T7_REARM_MIN_S) / 2))
+check("the module's 35 ns PPR is below the composite, hence subsumed",
+      35e-9 < a["tau_min_s"], (35e-9, a["tau_min_s"]))
+# what measuring the re-arm would buy: 4x
+check("pinning the re-arm to +/-3 ns would give 1 % at 3.3 Mcps",
+      abs(0.01 / 3e-9 - 3.333e6) < 1e4, 0.01 / 3e-9)
+check("which is ~4x the shipped 800 kcps",
+      3.9 < (0.01 / 3e-9) / ch.rate_ceiling(a, 0.01) < 4.3,
+      (0.01 / 3e-9) / ch.rate_ceiling(a, 0.01))
+# and where it stops being worth it: the module's own linearity limit
+check("beyond which the H8259's own 2.5 Mcps spec binds instead",
+      0.01 / 3e-9 > 2.5e6, 0.01 / 3e-9)
 
 print("\n[4] accuracy ceilings match the document")
 # n = target/delta_tau, from dn/dtau = n^2 exactly (type I)

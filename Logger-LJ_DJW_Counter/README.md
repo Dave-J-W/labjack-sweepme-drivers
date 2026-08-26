@@ -356,13 +356,24 @@ Three things that bite, in order:
 Less than its headline suggests for τ, and more than its headline suggests
 overall.
 
-The stated benefit is δτ ±32 → ±13 ns, lifting the 1 % ceiling to ~800 kcps. But
-channel A is *already* at ±12.5 ns from datasheet reasoning alone — 30 ns module
-pulse plus a 25–50 ns T7 re-arm — so there is little τ left to win, and channel B
-is dominated by the amplifier, which the loopback cannot see at all.
+Channel A sits at δτ = ±12.5 ns from datasheet reasoning, and per
+[Communique 7](../docs/CLAUDE_CODE_LABJACK_LIMITS.md) **all of it is the T7's
+unknown re-arm** — the module's own 35 ns is subsumed by the composite 55–80 ns,
+so its datasheet uncertainty does not propagate. Pin the re-arm to ±3 ns and the
+1 % ceiling moves from 800 kcps to **3.3 Mcps**, where the H8259's own 2.5 Mcps
+linearity takes over. That is ~4× more usable rate.
 
-Its real prize is **`min_high`**: finding out whether the H8259's 30 ns pulses
-are countable at all. The T7's minimum countable high time is unpublished and
+The catch: `recommend_tau()` holds `tau_min` at the 25 ns synchroniser floor
+while `tau_max` takes the measurement, so that formula cannot yield δτ below
+12.5 ns. Reaching ±3 ns needs **Test 8**, the capacitor-loading fit that
+separates the synchroniser from the RC, not Test 5 or 6 alone.
+
+Channel B gains nothing from any of this: it is dominated by the amplifier, which
+the loopback cannot see.
+
+The other prize is **`min_high`**: whether the H8259's 30 ns pulses are countable
+at all. Communique 7 §6 notes this fails *loudly* — the output is fixed-amplitude
+and fixed-width, so there is no partial-deficit mode, just counts near zero. The T7's minimum countable high time is unpublished and
 estimated at 25–50 ns. If it lands above 30 ns, channel A loses counts in a
 width-dependent, non-Poissonian way that no correction repairs. Communique 4
 calls this the single highest-value measurement in the project. If
