@@ -46,6 +46,7 @@ driver for high-speed counter reads — see [Counters](#counters) below.
 | `html_docu.py` | The HTML description string shown in the SweepMe! GUI |
 | `libs/labjack/ljm/` | Vendored LabJack LJM Python wrapper (`labjack-ljm==1.21.0`), bundled so the driver folder is self-contained |
 | `examples/test.py` | Standalone `pysweepme` usage example, no SweepMe! GUI needed |
+| `tests/` | Load and configuration-parsing checks, no hardware needed — see [`tests/README.md`](tests/README.md) |
 | `run.ini` | SweepMe! version metadata |
 
 `main.py` is the only name SweepMe! will load. `pysweepme`'s `get_main_py_path()`
@@ -173,6 +174,17 @@ Under 1.5.6.17, `DeviceManager.get_main_py_path()` resolves this folder to
 `main.py`, and the driver is confirmed to take the fallback branch rather than
 `pysweepme._utils`. The 1.6.1.1+ branch is covered against a stub, since no
 1.6.x release is published on PyPI.
+
+Both suites live in [`tests/`](tests/README.md) and are committed, so this is
+re-runnable after a SweepMe! upgrade or any change to the import block:
+
+```bash
+python tests/test_load_source_shim.py
+python tests/test_driver_loads.py
+```
+
+The first needs only an interpreter; the second needs `pysweepme` and `numpy`,
+and skips with a message if `pysweepme` is absent.
 
 What is *not* covered anywhere: anything that talks to a LabJack. `connect()`,
 `configure()`, `measure()` and the EF register writes need the native LJM
