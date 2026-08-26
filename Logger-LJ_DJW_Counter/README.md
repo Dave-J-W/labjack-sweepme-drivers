@@ -122,23 +122,84 @@ neither — it prefers `pysweepme.load_source` when present and otherwise carrie
 a local `importlib` equivalent, including the `sys.modules` registration the
 driver-qualified base class load needs. Identical to the sibling driver's shim.
 
+## Streamed acquisition (in progress)
+
+`measure()` currently reads by command-response and times the gate with
+`time.sleep()`, which puts USB and OS scheduling jitter — 0.3–1 ms, with long
+tails — directly into the rate. At a 1 s gate that is tolerable; at 0.1 s it is a
+0.3–1 % error, and it is the dominant error term below ~100 kcps.
+
+The replacement is hardware-clocked stream plus counter differencing: the
+device's crystal triggers every scan, the counter free-runs, and the gate is
+defined entirely by *which two scans get subtracted*. Host timing cannot enter
+the measurement, and nothing is ever reset so there is no blind window.
+Rationale and register-level detail in [docs/](../docs/).
+
+Two modules are in place, with the driver still on the old path for now:
+
+| Module | Contents |
+|---|---|
+| [`t7_stream.py`](t7_stream.py) | Pure arithmetic — 32-bit reconstruction, wrapped differences, gate extraction — plus `StreamCounter`, which wraps `eStreamStart`/`eStreamRead` with the LJM module injected so it can be tested against a fake |
+| [`loopback_selftest.py`](loopback_selftest.py) | PWM→counter loopback: pin/clock validation, the three test ladders, the teardown-and-rebuild PWM sequence, and the JSON calibration sidecar |
+
+Both live here rather than in `Labjack_T_Series_BaseClass.py` deliberately.
+SweepMe! loads a driver folder as a self-contained unit, so a module at the
+repository root would simply not exist once the folder is copied into the
+`Drivers` directory — and the base class stays byte-identical to upstream and to
+the sibling ADC driver, which is worth keeping true.
+
+Still to come: wiring `measure()` onto `StreamCounter`, and the dead-time
+correction layer with its nine per-gate output columns.
+
+### What the loopback test is actually worth
+
+The design document's headline is that running it collapses the dead-time
+uncertainty from ±32 ns to about ±13 ns, moving the 1 % accuracy ceiling from
+~308 kcps to ~800 kcps. That is contingent in a way the document does not say.
+
+`tau_max` uses the measured re-arm time while `tau_min` keeps the 25 ns
+synchroniser floor — an asymmetry that is correct, because the loopback drives an
+FIO output (≈550 Ω) into a CIO input (≈180 Ω) and so reads ~3× slower than a real
+50 Ω driver, making the measurement an upper bound. But it means the band width
+is `(min_low + 35) − 35`, so:
+
+| Measured `min_low` | Resulting δτ | Verdict |
+|---|---|---|
+| 25 ns (at the floor) | ±12.5 ns | the advertised result |
+| 37.5 ns | ±18.8 ns | still worthwhile |
+| 50 ns | ±25 ns | barely better than the ±32 ns prior |
+| ≥ 90 ns | ≥ ±32.5 ns | worse than not calibrating |
+
+So keep the jumper genuinely short, and if `min_low` comes back large, don't seed
+τ from it — either shorten the lead and re-run, or run Test 8 (capacitor loading)
+to separate the synchroniser from the RC and get a real number rather than a
+bound.
+
 ## Tests
 
 No LabJack hardware and no `LabJackM.dll` needed — the vendored wrapper imports
-without them, and the two base class methods that reach the device are stubbed
-where a test needs to inspect what they were passed.
+without them. Base class methods that reach the device are stubbed where a test
+needs to inspect what they were passed, and `StreamCounter` takes a fake LJM that
+records writes and serves synthetic scans.
 
 ```bash
 python tests/test_load_source_shim.py
 python tests/test_driver_loads.py
+python tests/test_t7_stream.py
+python tests/test_loopback_selftest.py
 ```
 
-8 and 27 checks. Between them they cover the shim on both pysweepme
-generations, module loading, every GUI field, unit labelling in both modes, the
-empty-pin-list guard, the `CIO`→`DIO` translation leaving columns alone, and the
-Hz arithmetic in `measure()`.
+8, 27, 70 and 96 checks. Between them: the `load_source` shim on both pysweepme
+generations; module loading; every GUI field; unit labelling in both modes; the
+`CIO`→`DIO` translation leaving columns alone; the Hz arithmetic; 32-bit
+reconstruction and rollover for both the counter and `CORE_TIMER`; gate
+extraction including the carried boundary scan across successive reads; timing
+fault and dummy-sample detection; the counter and PWM register orderings that
+throw if written wrong; the ladder values checked against the tables in
+`docs/CLAUDE_CODE_LOOPBACK_TEST.md`; and the sidecar's refusal to seed τ from a
+run whose device, pins or cable differ.
 
-Not covered: anything that talks to a LabJack. `connect()`, the counter EF
-register writes, and the real `read_counter_pins()` need the native library and
-hardware. Passing means the driver loads and computes correctly, not that it
-counts correctly.
+Not covered: anything that talks to a LabJack. `connect()`, the real
+`read_counter_pins()`, `eStreamStart` onward, and every EF register access need
+the native library and hardware. Passing means the driver loads, and computes
+correctly against known inputs — not that it counts correctly.
