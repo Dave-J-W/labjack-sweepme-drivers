@@ -36,24 +36,39 @@ def close(a, b, tol=1e-12):
 # --- fake LJM ---------------------------------------------------------------
 
 class FakeLJM:
-    """Records writes; serves scans from a queue of pre-built buffers."""
+    """Records writes; serves scans from a queue of pre-built buffers.
 
-    def __init__(self, buffers=None, actual_rate=1000.0):
+    Models the register state well enough for the enable read-back to mean
+    something: writes to DIO#_EF_ENABLE are remembered and read back, unless
+    clock_conflict is set, which reproduces the silent failure where the write
+    succeeds and the counter stays disabled.
+    """
+
+    def __init__(self, buffers=None, actual_rate=1000.0, clock_conflict=False):
         self.writes = []
         self.reads = []
         self.buffers = list(buffers or [])
         self.actual_rate = actual_rate
+        self.clock_conflict = clock_conflict
+        self.registers = {}
         self.started = None
         self.stopped = 0
 
     def eWriteName(self, handle, name, value):
         self.writes.append((name, value))
+        if name.endswith("_EF_ENABLE") and self.clock_conflict and value:
+            self.registers[name] = 0      # the write "succeeds" and does nothing
+        else:
+            self.registers[name] = value
 
     def eReadName(self, handle, name):
         self.reads.append(name)
         if name == "STREAM_SCANRATE_HZ_ACTUAL":
             return self.actual_rate
-        return 0.0
+        return self.registers.get(name, 0.0)
+
+    def written_names(self):
+        return [w[0] for w in self.writes]
 
     def namesToAddresses(self, n, names):
         return ([1000 + i for i in range(len(names))], [3] * len(names))
@@ -197,15 +212,84 @@ check("core timer third", names[2] == "CORE_TIMER", names[2])
 check("capture immediately after timer", names[3] == "STREAM_DATA_CAPTURE_16", names[3])
 check("honours a different pin", ts.counter_scan_list(16)[0] == "DIO16_EF_READ_A")
 
-print("\n[10] counter configuration order")
+print("\n[10] counter configuration: clock preamble first, then disable/index/enable")
 fake = FakeLJM()
-sc = ts.StreamCounter(fake, handle=1, counter_dio=18)
+sc = ts.StreamCounter(fake, handle=1, counter_dio=16)
 sc.configure_counter()
-check("disable, set index, enable -- in that order",
-      fake.writes == [("DIO18_EF_ENABLE", 0), ("DIO18_EF_INDEX", 7), ("DIO18_EF_ENABLE", 1)],
+check("the whole sequence, in order",
+      fake.writes == [
+          ("DIO_EF_CLOCK0_ENABLE", 0),
+          ("DIO_EF_CLOCK1_ENABLE", 0),
+          ("DIO_EF_CLOCK2_ENABLE", 0),
+          ("DIO16_EF_ENABLE", 0),
+          ("DIO16_EF_INDEX", 7),
+          ("DIO16_EF_ENABLE", 1),
+      ],
       fake.writes)
+check("enable was read back to verify",
+      "DIO16_EF_ENABLE" in fake.reads, fake.reads)
 
-print("\n[11] start adopts the device's actual scan rate")
+print("\n[11] the clock preamble is mandatory and comes first")
+# Clock0's factory default is enabled and it blocks BOTH CIO0 and CIO1, so
+# without this neither channel counts -- silently
+fake = FakeLJM()
+ts.StreamCounter(fake, handle=1, counter_dio=17).clock_preamble()
+check("all three clocks disabled",
+      fake.writes == [("DIO_EF_CLOCK0_ENABLE", 0), ("DIO_EF_CLOCK1_ENABLE", 0),
+                      ("DIO_EF_CLOCK2_ENABLE", 0)], fake.writes)
+fake = FakeLJM()
+sc = ts.StreamCounter(fake, handle=1, counter_dio=17)
+sc.configure_counter()
+names = fake.written_names()
+check("Clock0 is disabled before the counter is enabled",
+      names.index("DIO_EF_CLOCK0_ENABLE") < names.index("DIO17_EF_ENABLE"), names)
+
+print("\n[12] a clock conflict is caught, not left silent")
+fake = FakeLJM(clock_conflict=True)
+sc = ts.StreamCounter(fake, handle=1, counter_dio=16)
+try:
+    sc.configure_counter()
+    check("dead counter raises CounterEnableError", False, "no exception")
+except ts.CounterEnableError as exc:
+    check("dead counter raises CounterEnableError", True)
+    check("the message names Clock0 as the likely cause", "Clock0" in str(exc), str(exc)[:80])
+# and the check can be skipped deliberately
+fake = FakeLJM(clock_conflict=True)
+sc = ts.StreamCounter(fake, handle=1, counter_dio=16)
+sc.configure_counter(verify=False)
+check("verify=False skips the read-back", "DIO16_EF_ENABLE" not in fake.reads, fake.reads)
+
+print("\n[13] switching channels tears the old counter down")
+b1 = build_buffer(ramp(0, 100, 100), ramp(0, 40000, 100))
+fake = FakeLJM(buffers=[(b1, 0, 0)] * 4, actual_rate=1000.0)
+sc = ts.StreamCounter(fake, handle=1, counter_dio=16, gate_s=0.1)
+sc.configure_counter()
+sc.configure_stream()
+sc.start()
+sc.read_gates()                       # accumulate some carry
+before = len(fake.writes)
+sc.switch_channel(17)
+after = fake.written_names()[before:]
+check("now on channel B's pin", sc.counter_dio == 17, sc.counter_dio)
+check("stream was stopped", fake.stopped >= 1, fake.stopped)
+check("outgoing counter explicitly disabled", ("DIO16_EF_ENABLE", 0) in fake.writes[before:],
+      fake.writes[before:])
+check("clock preamble re-run on the switch", "DIO_EF_CLOCK0_ENABLE" in after, after)
+check("incoming counter enabled", ("DIO17_EF_ENABLE", 1) in fake.writes[before:])
+check("outgoing disable precedes incoming enable",
+      after.index("DIO16_EF_ENABLE") < after.index("DIO17_EF_INDEX"), after)
+# a gate straddling the switch would mix detectors 16x apart in dead time
+check("carried scans discarded", sc._carry_counter == [], sc._carry_counter)
+check("gate numbering restarted", sc._next_gate_index == 0, sc._next_gate_index)
+check("stream restarted because it had been running", sc._running is True)
+
+print("\n[14] disabling one counter in isolation")
+fake = FakeLJM()
+sc = ts.StreamCounter(fake, handle=1, counter_dio=16)
+sc.disable_counter(17)
+check("disable_counter writes a bare 0", fake.writes == [("DIO17_EF_ENABLE", 0)], fake.writes)
+
+print("\n[15] start adopts the device's actual scan rate")
 fake = FakeLJM(actual_rate=999.9)
 sc = ts.StreamCounter(fake, handle=1, scan_rate_hz=1000.0, gate_s=0.1)
 actual = sc.start()
@@ -214,7 +298,7 @@ check("requested rate was passed through", fake.started["rate"] == 1000.0, fake.
 check("scans_per_gate from actual rate", sc.scans_per_gate == 100, sc.scans_per_gate)
 check("four addresses streamed", fake.started["n_addr"] == 4, fake.started["n_addr"])
 
-print("\n[12] falls back to the register when eStreamStart reports nothing")
+print("\n[16] falls back to the register when eStreamStart reports nothing")
 class ZeroRate(FakeLJM):
     def eStreamStart(self, *a):
         FakeLJM.eStreamStart(self, *a)
@@ -224,7 +308,7 @@ sc = ts.StreamCounter(fake, handle=1)
 check("read STREAM_SCANRATE_HZ_ACTUAL", sc.start() == 1000.0 and
       "STREAM_SCANRATE_HZ_ACTUAL" in fake.reads, fake.reads)
 
-print("\n[13] gates across successive reads, with the boundary scan carried")
+print("\n[17] gates across successive reads, with the boundary scan carried")
 b1 = build_buffer(ramp(0, 100, 100), ramp(0, 40000, 100))
 b2 = build_buffer(ramp(100 * 100, 100, 100), ramp(100 * 40000, 40000, 100))
 b3 = build_buffer(ramp(200 * 100, 100, 100), ramp(200 * 40000, 40000, 100))
@@ -243,7 +327,7 @@ check("third read yields one more", len(g3) == 1, len(g3))
 check("indices continue across reads", g3[0].index == 1, g3[0].index)
 check("count still exact after carry", g3[0].counts_raw == 10000, g3[0].counts_raw)
 
-print("\n[14] backlog and dummy samples reach the gate flags")
+print("\n[18] backlog and dummy samples reach the gate flags")
 bad = build_buffer(ramp(0, 100, 100), ramp(0, 40000, 100))
 bad2 = build_buffer(ramp(100 * 100, 100, 100), ramp(100 * 40000, 40000, 100))
 bad2[5] = -9999.0
@@ -257,7 +341,7 @@ check("device backlog reported", stats["device_backlog"] == 17, stats["device_ba
 check("LJM_DUMMY_SEEN flagged", "LJM_DUMMY_SEEN" in gates[0].flags, gates[0].flags)
 check("DEVICE_BACKLOG flagged", "DEVICE_BACKLOG" in gates[0].flags, gates[0].flags)
 
-print("\n[15] reading before start is refused")
+print("\n[19] reading before start is refused")
 sc = ts.StreamCounter(FakeLJM(), handle=1)
 try:
     sc.read_gates()
@@ -265,14 +349,14 @@ try:
 except ts.StreamError:
     check("read before start raises", True)
 
-print("\n[16] context manager configures and stops")
+print("\n[20] context manager configures and stops")
 fake = FakeLJM(buffers=[(build_buffer([0], [0]), 0, 0)], actual_rate=1000.0)
 with ts.StreamCounter(fake, handle=1, counter_dio=18) as sc:
     check("counter enabled inside the block", ("DIO18_EF_ENABLE", 1) in fake.writes)
     check("stream clock source set", ("STREAM_CLOCK_SOURCE", 0) in fake.writes)
 check("stream stopped on exit", fake.stopped == 1, fake.stopped)
 
-print("\n[17] Gate carries the raw quantities for reversibility")
+print("\n[21] Gate carries the raw quantities for reversibility")
 g = ts.Gate(3, 12345, 0.1, ["X"])
 d = g.as_dict()
 check("raw count preserved", d["counts_raw"] == 12345)

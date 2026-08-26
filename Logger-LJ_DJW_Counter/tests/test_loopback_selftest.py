@@ -64,11 +64,17 @@ except lb.LoopbackError:
     check("non-counter pin rejected", True)
 
 print("\n[3] pin-pair validation")
-clock, warns = lb.validate(0, 18)
-check("FIO0 + CIO2 is the clean pair", clock == 0 and warns == [], (clock, warns))
-clock, warns = lb.validate(0, 16)
-check("CIO0 works but warns about the 16-bit clock", clock == 2 and len(warns) == 1, warns)
-check("warning names the roll limit", "65535" in warns[0], warns[0])
+# this rig is wired to CIO0 and CIO1; CIO2 remains valid T7 logic but is unused
+clock, notes = lb.validate(0, 16)
+check("channel A: FIO0 + CIO0 resolves to Clock2", clock == 2, clock)
+check("and says so as a note, not a warning", len(notes) == 1, notes)
+check("the note calls 16 bits ample", "ample" in notes[0], notes[0])
+check("the note names the roll limit", "65535" in notes[0], notes[0])
+clock, notes = lb.validate(0, 17)
+check("channel B: FIO0 + CIO1 resolves to Clock1", clock == 1, clock)
+clock, notes = lb.validate(0, 18)
+check("CIO2 still resolves to Clock0 with nothing to note",
+      clock == 0 and notes == [], (clock, notes))
 for bad_pwm in (1, 6, 18):
     try:
         lb.validate(bad_pwm, 18)
@@ -87,6 +93,25 @@ except lb.LoopbackError as exc:
     check("CIO3 with stream rejected", "stream mode" in str(exc))
 clock, _ = lb.validate(0, 19, use_stream=False)
 check("CIO3 allowed without stream", clock == 0, clock)
+
+print("\n[3b] the self-test refuses to run while another counter is enabled")
+# the clock this test needs blocks the other counter, which is why it is an
+# offline maintenance action rather than something to run during acquisition
+try:
+    lb.validate(0, 16, other_counters_enabled=(17,))
+    check("refuses when the other channel is counting", False, "no exception")
+except lb.LoopbackError as exc:
+    check("refuses when the other channel is counting", "DIO17" in str(exc), str(exc)[:90])
+    check("the message says it is offline-only", "offline" in str(exc))
+try:
+    lb.validate(0, 17, other_counters_enabled=(16,))
+    check("refuses in the other direction too", False, "no exception")
+except lb.LoopbackError:
+    check("refuses in the other direction too", True)
+clock, _ = lb.validate(0, 16, other_counters_enabled=(16,))
+check("the counter under test does not count against itself", clock == 2, clock)
+clock, _ = lb.validate(0, 16, other_counters_enabled=())
+check("nothing enabled is fine", clock == 2, clock)
 
 print("\n[4] roll limits differ between Clock0 and its halves")
 check("Clock0 is 32-bit", lb.max_roll_for_clock(0) == 2 ** 32 - 1)

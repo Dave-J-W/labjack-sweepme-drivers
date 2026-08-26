@@ -4,6 +4,10 @@
 in the τ budget, using only the T7 and one jumper wire. Source and gate share the same 80 MHz
 crystal, so expected counts are an exact integer — there are no statistics to fight.
 
+**This is an offline maintenance action, not a runtime feature.** Run it with the PMT cable
+disconnected from the counter terminal and no measurement in progress. It needs a DIO_EF clock,
+which conflicts with one of the counters, so nothing else should be counting while it runs.
+
 **What it yields**
 
 | Output | Replaces in the τ budget | Effect |
@@ -57,8 +61,11 @@ def validate(pwm_dio, counter_dio, use_stream):
                          "in command-response mode with CORE_TIMER in the same packet")
     clk = resolve_clock(counter_dio)
     if clk != 0:
-        warn(f"DIO{counter_dio} forces Clock{clk} (16-bit, ROLL <= 65535). "
-             f"CIO2 is the unconstrained choice.")
+        info(f"DIO{counter_dio} forces Clock{clk} (16-bit, ROLL <= 65535) — "
+             f"ample, every ladder below uses ROLL <= 8000.")
+    if other_counter_enabled():
+        raise RuntimeError(f"Clock{clk} will block another enabled counter. Disable all "
+                           f"DIO_EF except DIO{counter_dio} before running the self-test.")
     return clk
 ```
 
@@ -66,10 +73,17 @@ Clock0 consumes the full 32-bit timer; Clock1 and Clock2 are its two 16-bit halv
 is mutually exclusive with Clock1/Clock2**. Explicitly write `DIO_EF_CLOCK#_ENABLE = 0` for the
 two clocks you are not using before enabling the one you are — and check the returned error
 rather than assuming, since a stale power-up default is the most common cause of a silent
-failure here.
+failure here. Clock0's factory default is **enabled**, and it blocks both CIO0 and CIO1.
 
-Defaults to ship: `pwm_dio = 0` (FIO0, on the screw terminals — easiest jumper),
-`counter_dio = 18` (CIO2, on the DB15).
+Defaults for this installation (per Communique 4): `pwm_dio = 0` (FIO0, on the screw terminals —
+easiest jumper), `counter_dio = 16` for channel A with `clock = 2`, or `counter_dio = 17` for
+channel B with `clock = 1`. Note the inversion — CIO0 is tested with Clock2 and CIO1 with
+Clock1, because each counter is blocked by the *other* 16-bit clock.
+
+Channel B (R7154 → 590A, τ ≈ 1.1 µs) has no need for this test: its dead time is set by the
+amplifier's microsecond shaping, and the T7's nanosecond-scale limits are irrelevant there. Run
+the full ladder set on **channel A only**; on channel B run just Tests 1–3 (plumbing, gate
+scaling, rollover) to confirm the acquisition path.
 
 ---
 
@@ -121,9 +135,9 @@ def set_pwm(pwm_dio, clk, divisor, roll, config_a):
 ```
 
 * `DIO#_EF_INDEX` may only be written while `DIO#_EF_ENABLE = 0`.
-* Leave the stream **running** across the whole sweep and reconfigure the PWM by
-  command-response between points; C-R is permitted during stream (only analog inputs are
-  blocked). This exercises the exact production code path.
+* Leave the test's own stream **running** across the whole sweep and reconfigure the PWM by
+  command-response between points rather than restarting the stream each time; C-R is permitted
+  during stream (only analog inputs are blocked). This exercises the exact production code path.
 * After each `set_pwm`, wait ≥ 5 ms, then **discard the next 2 gates** before measuring.
 * Geometry reminder: PWM sets the line HIGH at clock count 0 and LOW at `CONFIG_A`, so
   `high = CONFIG_A·tick`, `low = (ROLL − CONFIG_A)·tick`, `f = 80e6/(DIVISOR·ROLL)`, and there

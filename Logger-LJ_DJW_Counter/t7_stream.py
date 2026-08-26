@@ -33,10 +33,25 @@ U32 = 2 ** 32             # both the counter and CORE_TIMER are 32-bit
 
 HS_COUNTER_EF_INDEX = 7   # DIO_EF index for the high-speed counter
 
-# The one T7 high-speed counter with no clock-resource conflict, and on the
-# 180 ohm CIO bank rather than the 550 ohm FIO bank, so fast edges survive
-# better. See docs/CLAUDE_CODE_LOOPBACK_TEST.md section 1.
-DEFAULT_COUNTER_DIO = 18
+# This rig is wired to CIO0 (channel A) and CIO1 (channel B), used one at a
+# time. DIO18/CIO2 is the conflict-free counter in general and earlier revisions
+# of the design specified it, but it is not what is connected here -- see
+# docs/README.md. Pins come from channels.py rather than being defaulted.
+DEFAULT_COUNTER_DIO = 16
+
+# Disabling all three DIO_EF clocks before enabling a counter is mandatory, not
+# hygiene. T7 firmware enables Clock0 by factory default and Clock0 blocks BOTH
+# CIO0 and CIO1, so without this neither channel counts -- with no error, just
+# zeros. Communique 4 calls it the first bug anyone hits on this rig.
+#
+# It lives here rather than in channels.py because it is global acquisition
+# setup, not per-channel data; keeping it here means neither module has to import
+# the other, and no helper ends up registered in sys.modules under a bare name.
+CLOCK_PREAMBLE = (
+    ("DIO_EF_CLOCK0_ENABLE", 0),
+    ("DIO_EF_CLOCK1_ENABLE", 0),
+    ("DIO_EF_CLOCK2_ENABLE", 0),
+)
 
 # LJM substitutes this for a sample it could not deliver.
 LJM_DUMMY_VALUE = -9999.0
@@ -44,6 +59,15 @@ LJM_DUMMY_VALUE = -9999.0
 
 class StreamError(Exception):
     """Raised when the stream cannot be trusted, rather than returning bad data."""
+
+
+class CounterEnableError(StreamError):
+    """The counter did not come up enabled.
+
+    Its own class because this is the failure mode the whole clock preamble
+    exists to prevent, and it is silent otherwise: a clock conflict makes the
+    enable write succeed and the counter sit at zero.
+    """
 
 
 # --- pure arithmetic --------------------------------------------------------
@@ -225,16 +249,85 @@ class StreamCounter:
 
     # -- configuration --
 
-    def configure_counter(self):
-        """Enable the high-speed counter on the chosen pin.
+    def clock_preamble(self):
+        """Disable all three DIO_EF clocks. Mandatory, every session.
+
+        T7 firmware enables Clock0 by factory default and Clock0 blocks *both*
+        CIO0 and CIO1, so without this neither counter counts -- and there is no
+        error, just zeros. Per docs/CLAUDE_CODE_CHANNELS.md this is the first bug
+        anyone hits on this rig.
+        """
+        for name, value in CLOCK_PREAMBLE:
+            self.ljm.eWriteName(self.handle, name, value)
+
+    def disable_counter(self, counter_dio):
+        """Disable one counter's DIO_EF.
+
+        Used when switching channels: leaving both enabled costs nothing
+        electrically but invites the wrong tau being applied to the wrong
+        column, which is the failure the per-channel table exists to prevent.
+        """
+        self.ljm.eWriteName(self.handle, "DIO%d_EF_ENABLE" % counter_dio, 0)
+
+    def configure_counter(self, verify=True):
+        """Run the clock preamble, then enable the high-speed counter.
 
         The disable/set-index/enable order is required: writing DIO#_EF_INDEX
         while the EF is enabled throws.
+
+        verify reads DIO#_EF_ENABLE back and raises if it is 0. That read is the
+        only way to catch a clock conflict, which otherwise lets the write
+        succeed and leaves the counter dead.
         """
+        self.clock_preamble()
+
         prefix = "DIO%d_EF" % self.counter_dio
         self.ljm.eWriteName(self.handle, prefix + "_ENABLE", 0)
         self.ljm.eWriteName(self.handle, prefix + "_INDEX", HS_COUNTER_EF_INDEX)
         self.ljm.eWriteName(self.handle, prefix + "_ENABLE", 1)
+
+        if verify:
+            self.verify_counter_enabled()
+
+    def verify_counter_enabled(self):
+        """Confirm the counter actually came up enabled."""
+        state = self.ljm.eReadName(self.handle, "DIO%d_EF_ENABLE" % self.counter_dio)
+        if not state:
+            msg = (
+                "DIO%d_EF_ENABLE read back as %r after being set to 1. A clock "
+                "resource conflict fails exactly this way, silently. Check that "
+                "Clock0 is disabled (its factory default is enabled, and it blocks "
+                "both CIO0 and CIO1) and that no other DIO_EF is enabled."
+                % (self.counter_dio, state)
+            )
+            raise CounterEnableError(msg)
+        return True
+
+    def switch_channel(self, counter_dio, gate_s=None):
+        """Move acquisition to the other channel's counter.
+
+        Stop the stream, disable the outgoing counter, re-run the preamble,
+        enable the incoming one, restart. Carried scans and gate indices are
+        discarded, because a gate that straddled the switch would mix two
+        detectors with dead times a factor of 16 apart.
+        """
+        was_running = self._running
+        self.stop()
+        if counter_dio != self.counter_dio:
+            self.disable_counter(self.counter_dio)
+        self.counter_dio = counter_dio
+        if gate_s is not None:
+            self.gate_s = float(gate_s)
+
+        self._carry_counter = []
+        self._carry_timer = []
+        self._next_gate_index = 0
+
+        self.configure_counter()
+        self.configure_stream()
+        if was_running:
+            self.start()
+        return self.counter_dio
 
     def configure_stream(self, buffer_size_bytes=32768, resolution_index=0):
         self.ljm.eWriteName(self.handle, "STREAM_CLOCK_SOURCE", 0)

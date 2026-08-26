@@ -10,27 +10,36 @@ with the defaults below.
 ## 1. Acquisition: stream + differencing (final)
 
 ```text
-# counter — DIO18/CIO2 is the only T7 high-speed counter with no resource conflict
-DIO18_EF_ENABLE = 0
-DIO18_EF_INDEX  = 7          # high-speed hardware counter, rising edge
-DIO18_EF_ENABLE = 1
+# clocks — MANDATORY. Clock0's factory default is ENABLED and it blocks the CIO0 and CIO1
+# counters. Without this, neither channel counts, and it fails silently.
+DIO_EF_CLOCK0_ENABLE = 0
+DIO_EF_CLOCK1_ENABLE = 0
+DIO_EF_CLOCK2_ENABLE = 0
+
+# counter — n = 16 (CIO0, channel A) or 17 (CIO1, channel B). One at a time; leave the
+# other channel's DIO_EF disabled. See Communique 4 for the per-channel parameters.
+DIO{n}_EF_ENABLE = 0
+DIO{n}_EF_INDEX  = 7          # high-speed hardware counter, rising edge
+DIO{n}_EF_ENABLE = 1
 
 # stream
 STREAM_CLOCK_SOURCE     = 0          # internal crystal
 STREAM_RESOLUTION_INDEX = 0
 STREAM_BUFFER_SIZE_BYTES = 32768
-scan_list = [DIO18_EF_READ_A, STREAM_DATA_CAPTURE_16,
-             CORE_TIMER,      STREAM_DATA_CAPTURE_16]
+scan_list = [DIO{n}_EF_READ_A, STREAM_DATA_CAPTURE_16,
+             CORE_TIMER,       STREAM_DATA_CAPTURE_16]
 ScanRate     = 1000.0        # Hz; exact (roll = 80e6/(8*1000)-1 = 9999)
 ScansPerRead = 100           # = one 0.1 s gate
 ```
 
 Rules that are not optional:
 
-* Never write `DIO18_EF_INDEX` while `DIO18_EF_ENABLE = 1` (throws).
+* Never write `DIO{n}_EF_INDEX` while `DIO{n}_EF_ENABLE = 1` (throws).
 * Never use `READ_A_AND_RESET` (10–30 µs blind window). Difference the free-running counter.
 * Never use the Interrupt Counter (`INDEX = 8`): 20 k edges/s cap while streaming.
 * CIO3/DIO19's counter is unusable — stream mode owns it.
+* Enable exactly one counter. Read back `DIO{n}_EF_ENABLE` and abort if it is 0: a
+  clock conflict fails at enable time, and silently.
 * Use `ScanRate_actual` returned by `eStreamStart`, not the requested value.
 * Reconstruct 32-bit: `val = LSW + 65536*MSW`; `STREAM_DATA_CAPTURE_16` must immediately
   follow each 32-bit channel.
@@ -53,11 +62,12 @@ m     = N_raw / dt_s
 
 ### 2.1 Front-end constraint — check this before anything else
 
-T7 CIO/EIO/MIO lines have ≈180 Ω series protection resistance (FIO ≈550 Ω, so use CIO2).
+T7 CIO/EIO/MIO lines have ≈180 Ω series protection resistance (FIO ≈550 Ω, which is why the
+counters live on CIO).
 Thresholds are ≈0.9 V low / ≈2.1 V high on 3.3 V logic. With load capacitance `C` at the pin
 the input is a single-pole RC:
 
-| Cable to CIO2 | C | RC | rise to 2.1 V | fall to 0.9 V | f_3dB | **min usable pulse width** |
+| Cable to counter pin | C | RC | rise to 2.1 V | fall to 0.9 V | f_3dB | **min usable pulse width** |
 |---|---|---|---|---|---|---|
 | short jumper | 30 pF | 5.4 ns | 5.5 ns | 7.0 ns | 29.5 MHz | ~16 ns |
 | 1 ft ribbon | 50 pF | 9.0 ns | 9.1 ns | 11.7 ns | 17.7 MHz | **~27 ns** |
@@ -142,7 +152,7 @@ ignorance dominates and only a calibration can improve it.
 
 | Name | Default | Notes |
 |---|---|---|
-| `counter_dio` | 18 | CIO2 |
+| `counter_dio` | 16 or 17 | CIO0 = channel A, CIO1 = channel B; one at a time |
 | `scan_rate_hz` | 1000.0 | hardware clock |
 | `gate_s` | 0.1 | → `scans_per_gate = round(gate_s * scan_rate_actual)` |
 | `deadtime_model` | `"type1"` | `none` \| `type1` \| `type2` |
@@ -208,14 +218,15 @@ averaging gates — it does not average down.
 | `loss > 0.20` | flag `LOSS_OUT_OF_RANGE`; still report, but mark unreliable |
 | `m*tau_max >= 1` (type I) | `TAU_INCONSISTENT`; refuse to report a corrected rate |
 | `m*tau >= 1/e` (type II) | `AMBIGUOUS`; refuse |
-| corrected rate super-linear vs. attenuation | suspect double counting from ringing — add RC snubber at CIO2 |
+| corrected rate super-linear vs. attenuation | suspect double counting from ringing — add RC snubber at the counter pin |
 | `dt_s` vs `scans/scan_rate` mismatch > 0.1 % | `TIMING_FAULT` |
 
 ---
 
 ## 4. Optional, costs nothing, needs no extra hardware
 
-Loopback self-test using the T7's own PWM (Clock0 on FIO0 → jumper to CIO2) validates the
+Loopback self-test using the T7's own PWM (FIO0 → jumper to the counter pin; Clock2 for CIO0,
+Clock1 for CIO1) validates the
 counter, stream, differencing and gate length against the same crystal, and a duty-cycle
 sweep measures the actual minimum pulse width your board+cable will count. Worth wiring as a
 driver diagnostic action even if never run in production, because it converts `tau_unknown`

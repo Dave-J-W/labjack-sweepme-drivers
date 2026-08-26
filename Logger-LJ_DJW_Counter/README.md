@@ -135,45 +135,100 @@ defined entirely by *which two scans get subtracted*. Host timing cannot enter
 the measurement, and nothing is ever reset so there is no blind window.
 Rationale and register-level detail in [docs/](../docs/).
 
-Two modules are in place, with the driver still on the old path for now:
+Three modules are in place, with the driver still on the old path for now:
 
 | Module | Contents |
 |---|---|
-| [`t7_stream.py`](t7_stream.py) | Pure arithmetic — 32-bit reconstruction, wrapped differences, gate extraction — plus `StreamCounter`, which wraps `eStreamStart`/`eStreamRead` with the LJM module injected so it can be tested against a fake |
+| [`channels.py`](channels.py) | Per-channel dead-time and pin parameters, the 590A shaping scaling, and the derived ceilings and turnover rates |
+| [`t7_stream.py`](t7_stream.py) | Pure arithmetic — 32-bit reconstruction, wrapped differences, gate extraction — plus `StreamCounter`: clock preamble, counter enable with read-back, channel switching, and `eStreamStart`/`eStreamRead` with the LJM module injected so it can be tested against a fake |
 | [`loopback_selftest.py`](loopback_selftest.py) | PWM→counter loopback: pin/clock validation, the three test ladders, the teardown-and-rebuild PWM sequence, and the JSON calibration sidecar |
 
-Both live here rather than in `Labjack_T_Series_BaseClass.py` deliberately.
+All three live here rather than in `Labjack_T_Series_BaseClass.py` deliberately.
 SweepMe! loads a driver folder as a self-contained unit, so a module at the
 repository root would simply not exist once the folder is copied into the
 `Drivers` directory — and the base class stays byte-identical to upstream and to
 the sibling ADC driver, which is worth keeping true.
 
-Still to come: wiring `measure()` onto `StreamCounter`, and the dead-time
-correction layer with its nine per-gate output columns.
+Still to come: the dead-time correction layer with its nine per-gate columns, and
+wiring `measure()` onto `StreamCounter`.
+
+### Two channels, one at a time
+
+Per [Communique 4](../docs/CLAUDE_CODE_CHANNELS.md), which governs τ, model and
+pins over the earlier documents:
+
+| | Channel A | Channel B |
+|---|---|---|
+| Detector | Hamamatsu H8259 counting head | Hamamatsu R7154 → ORTEC 590A |
+| Pin | CIO0 / DIO16 | CIO1 / DIO17 |
+| Model | type I | **type II — paralyzable, turns over** |
+| τ | 55 / **67** / 80 ns | 800 / **1100** / 2200 ns |
+| 1 % ceiling | ~800 kcps | **~14 kcps** |
+| Loopback clock | Clock**2** | Clock**1** |
+
+They differ by 16× in τ and ~56× in usable rate, and by model type, so they
+cannot share correction parameters. Note the clock inversion — CIO0 is tested
+with Clock2 and CIO1 with Clock1, because each counter is blocked by the *other*
+16-bit clock.
+
+Three things that bite, in order:
+
+1. **The clock preamble is mandatory.** T7 firmware enables Clock0 by factory
+   default and Clock0 blocks *both* CIO0 and CIO1, so without disabling it
+   neither channel counts — with no error, just zeros. `configure_counter()`
+   runs the preamble first and then reads `DIO#_EF_ENABLE` back, because a clock
+   conflict fails at enable time and is otherwise silent.
+2. **Do not 50 Ω terminate channel A at the T7.** The H8259 gives +2.0 V into
+   50 Ω against a ~2.1 V threshold, so a terminated pulse sits at or below
+   threshold — amplitude-dependent loss that no dead-time model can describe.
+   Leave it open; the far end sees ~4 V, within the T7's 5 V tolerance.
+3. **τ_B tracks the 590A shaping switch** (`τ_B ≈ 2.2 × shaping`). `channels.py`
+   makes the shaping a required argument for channel B and refuses to default
+   it, because a silently wrong τ_B by a factor of 3 is the likeliest long-term
+   data-quality failure here.
 
 ### What the loopback test is actually worth
 
-The design document's headline is that running it collapses the dead-time
-uncertainty from ±32 ns to about ±13 ns, moving the 1 % accuracy ceiling from
-~308 kcps to ~800 kcps. That is contingent in a way the document does not say.
+Less than its headline suggests for τ, and more than its headline suggests
+overall.
 
-`tau_max` uses the measured re-arm time while `tau_min` keeps the 25 ns
-synchroniser floor — an asymmetry that is correct, because the loopback drives an
-FIO output (≈550 Ω) into a CIO input (≈180 Ω) and so reads ~3× slower than a real
-50 Ω driver, making the measurement an upper bound. But it means the band width
-is `(min_low + 35) − 35`, so:
+The stated benefit is δτ ±32 → ±13 ns, lifting the 1 % ceiling to ~800 kcps. But
+channel A is *already* at ±12.5 ns from datasheet reasoning alone — 30 ns module
+pulse plus a 25–50 ns T7 re-arm — so there is little τ left to win, and channel B
+is dominated by the amplifier, which the loopback cannot see at all.
+
+Its real prize is **`min_high`**: finding out whether the H8259's 30 ns pulses
+are countable at all. The T7's minimum countable high time is unpublished and
+estimated at 25–50 ns. If it lands above 30 ns, channel A loses counts in a
+width-dependent, non-Poissonian way that no correction repairs. Communique 4
+calls this the single highest-value measurement in the project. If
+`min_high > 10 ns`, insert a non-retriggerable 74HC221 one-shot at ~100 ns near
+the T7: τ_A becomes ~110 ns, type I by construction, and the ceiling moves to
+~500 kcps — a modest price for removing an unmodellable failure mode.
+
+There is also a contingency in the `min_low` half. `tau_max` uses the measured
+re-arm time while `tau_min` keeps the 25 ns synchroniser floor — correct, because
+the loopback drives an FIO output (≈550 Ω) into a CIO input (≈180 Ω) and so reads
+~3× slower than a real 50 Ω driver, making the measurement an upper bound. But it
+means the band is `(min_low + 35) − 35`:
 
 | Measured `min_low` | Resulting δτ | Verdict |
 |---|---|---|
 | 25 ns (at the floor) | ±12.5 ns | the advertised result |
 | 37.5 ns | ±18.8 ns | still worthwhile |
-| 50 ns | ±25 ns | barely better than the ±32 ns prior |
+| 50 ns | ±25 ns | no better than the datasheet prior |
 | ≥ 90 ns | ≥ ±32.5 ns | worse than not calibrating |
 
 So keep the jumper genuinely short, and if `min_low` comes back large, don't seed
 τ from it — either shorten the lead and re-run, or run Test 8 (capacitor loading)
 to separate the synchroniser from the RC and get a real number rather than a
 bound.
+
+Run the full ladder set on **channel A only**. Channel B needs just Tests 1–3
+(plumbing, gate scaling, rollover) to confirm the acquisition path; its
+microsecond dead time makes the T7's nanosecond limits irrelevant. The test is an
+**offline maintenance action** — it needs a clock that blocks the other counter,
+so `validate()` refuses to run while another counter is enabled.
 
 ## Tests
 
@@ -185,19 +240,24 @@ records writes and serves synthetic scans.
 ```bash
 python tests/test_load_source_shim.py
 python tests/test_driver_loads.py
+python tests/test_channels.py
 python tests/test_t7_stream.py
 python tests/test_loopback_selftest.py
 ```
 
-8, 27, 70 and 96 checks. Between them: the `load_source` shim on both pysweepme
-generations; module loading; every GUI field; unit labelling in both modes; the
-`CIO`→`DIO` translation leaving columns alone; the Hz arithmetic; 32-bit
-reconstruction and rollover for both the counter and `CORE_TIMER`; gate
-extraction including the carried boundary scan across successive reads; timing
-fault and dummy-sample detection; the counter and PWM register orderings that
-throw if written wrong; the ladder values checked against the tables in
-`docs/CLAUDE_CODE_LOOPBACK_TEST.md`; and the sidecar's refusal to seed τ from a
-run whose device, pins or cable differ.
+8, 27, 59, 86 and 104 checks. Between them: the `load_source` shim on both
+pysweepme generations; module loading; every GUI field; unit labelling in both
+modes; the `CIO`→`DIO` translation leaving columns alone; the Hz arithmetic;
+every per-channel τ, model, pin and clock asserted against Communique 4, with
+the ceilings and turnover rates recomputed; the 590A shaping scaling and its
+refusal to be defaulted; 32-bit reconstruction and rollover for both the counter
+and `CORE_TIMER`; gate extraction including the carried boundary scan across
+successive reads; timing fault and dummy-sample detection; the clock preamble
+ordering and the read-back that catches a silent clock conflict; the channel
+switch tearing down the outgoing counter and discarding straddling gates; the
+counter and PWM register orderings that throw if written wrong; the ladder values
+checked against the tables in `docs/CLAUDE_CODE_LOOPBACK_TEST.md`; and the
+sidecar's refusal to seed τ from a run whose device, pins or cable differ.
 
 Not covered: anything that talks to a LabJack. `connect()`, the real
 `read_counter_pins()`, `eStreamStart` onward, and every EF register access need

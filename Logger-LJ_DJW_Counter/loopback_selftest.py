@@ -70,11 +70,16 @@ def resolve_clock(counter_dio):
     raise LoopbackError(msg)
 
 
-def validate(pwm_dio, counter_dio, use_stream=True):
+def validate(pwm_dio, counter_dio, use_stream=True, other_counters_enabled=()):
     """Check the pin pair can work, and return the clock to drive PWM from.
 
-    Warnings are returned rather than printed so the caller decides how to
-    surface them.
+    other_counters_enabled: counter pins currently enabled elsewhere. The clock
+    this test needs will block one of them, so any overlap is refused rather than
+    silently killing a counter mid-measurement. This is why the self-test is an
+    offline maintenance action and never runs concurrently with acquisition.
+
+    Notes are returned rather than printed so the caller decides how to surface
+    them.
     """
     if pwm_dio not in PWM_CAPABLE_T7:
         msg = ("DIO%d cannot do PWM Out on a T7; use one of %s"
@@ -93,13 +98,24 @@ def validate(pwm_dio, counter_dio, use_stream=True):
         raise LoopbackError(msg)
 
     clock = resolve_clock(counter_dio)
-    warnings = []
+
+    others = [p for p in other_counters_enabled if p != counter_dio]
+    if others:
+        msg = ("Clock%d is needed to drive this test and will block the counter on "
+               "DIO%s. Disable every DIO_EF except DIO%d before running the self-test; "
+               "it is an offline maintenance action, not a runtime feature."
+               % (clock, others if len(others) > 1 else others[0], counter_dio))
+        raise LoopbackError(msg)
+
+    notes = []
     if clock != 0:
-        warnings.append(
-            "DIO%d forces Clock%d, which is 16-bit (ROLL <= %d). DIO18 (CIO2) is the "
-            "unconstrained choice." % (counter_dio, clock, CLOCK12_MAX_ROLL)
+        # Informational, not a warning: 16 bits is ample here. Every ladder in
+        # Communique 3 uses ROLL <= 8000, three orders below the limit.
+        notes.append(
+            "DIO%d forces Clock%d, which is 16-bit (ROLL <= %d) -- ample, every ladder "
+            "uses ROLL <= 8000." % (counter_dio, clock, CLOCK12_MAX_ROLL)
         )
-    return clock, warnings
+    return clock, notes
 
 
 def max_roll_for_clock(clock):

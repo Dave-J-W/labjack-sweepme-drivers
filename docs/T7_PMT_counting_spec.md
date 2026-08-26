@@ -8,7 +8,7 @@ recommended maximum count rates.
 
 | Question | Answer |
 |---|---|
-| Which counter? | `DIO_EF INDEX=7` (High-Speed Counter, hardware) on **DIO18 / CIO2** |
+| Which counter? | `DIO_EF INDEX=7` (High-Speed Counter, hardware). CIO2 is the conflict-free pin in general; **this installation uses CIO0 and CIO1, one at a time** — see Communique 4 |
 | Stream or Lua? | **Stream.** Lua is not required and is worse (float precision trap) |
 | Gate definition | Difference the cumulative counter across *N* hardware-clocked stream scans |
 | Reset the counter? | **Never.** `READ_A_AND_RESET` has a 10–30 µs blind window |
@@ -34,6 +34,12 @@ limits that cripple the interrupt counter. They share silicon with other feature
 | CounterD | DIO19 / CIO3 | **used by stream mode** | unusable in this design |
 
 Source: <https://support.labjack.com/docs/13-2-8-high-speed-counter-t-series-datasheet>
+
+**In this installation** the two PMT chains are wired to CIO0 and CIO1 and are used one at a
+time, which makes that pair workable: with only one counter enabled, the clock conflicts only
+matter during the offline loopback self-test, where CIO0 is tested with Clock2 and CIO1 with
+Clock1. The mandatory step is disabling Clock0 — its factory default is *enabled*, and it blocks
+both CIO0 and CIO1. See Communique 4 for per-channel dead-time parameters.
 
 **Do not use the Interrupt Counter (`INDEX=8`).** Firmware services every edge; the aggregate
 limit is 70 k edges/s, dropping to **20 k edges/s when stream is active**, and it counts both
