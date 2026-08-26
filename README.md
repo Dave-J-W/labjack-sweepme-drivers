@@ -57,20 +57,46 @@ Counter drivers, and is unreliable in the other direction too
 loader reads: the folder-name prefix picks the module. Both drivers here are
 corrected to `# Type: Logger`.
 
+## Design documents
+
+[`docs/`](docs/) holds the design material behind the counter driver's move from
+command-response to hardware-clocked stream acquisition, plus the derivation
+scripts the numbers came from. Start with
+[`CLAUDE_CODE_BRIEF.md`](docs/CLAUDE_CODE_BRIEF.md).
+
+One reconciliation to know about: the three documents quote different dead-time
+uncertainties, and therefore different accuracy ceilings — ±32 ns / 308 kcps in
+the brief, ±13 ns / 800 kcps in the loopback document, and `τ ≈ 110–130 ns` /
+~1.5 Mcps in §2.6 of the spec. Since `∂n/∂τ = n²` exactly, the ceiling is just
+`target/δτ`, so these are one model at three states of knowledge about τ rather
+than three competing claims. §2.6 is the post-calibration case but doesn't say
+so. **The brief governs** — it is marked final, and its numbers are the ones
+`docs/analysis/apriori.py` reproduces.
+
 ## Tests
 
-Each driver carries load and configuration-parsing checks that need no LabJack
-hardware, because the vendored LJM wrapper imports without `LabJackM.dll`:
+Neither driver's suite needs a LabJack or `LabJackM.dll` — the vendored LJM
+wrapper reports the missing library and imports anyway, and the code that would
+reach a device is driven by fakes.
 
 ```bash
 python Logger-LJ_ADC_DJW/tests/test_load_source_shim.py
 python Logger-LJ_ADC_DJW/tests/test_driver_loads.py
+python Logger-LJ_DJW_Counter/tests/test_load_source_shim.py
 python Logger-LJ_DJW_Counter/tests/test_driver_loads.py
+python Logger-LJ_DJW_Counter/tests/test_t7_stream.py
+python Logger-LJ_DJW_Counter/tests/test_loopback_selftest.py
 ```
 
-They cover loading, GUI-parameter parsing, and unit labelling. They do **not**
-cover anything that talks to a device — `connect()`, `configure()`, `measure()`
-and every EF register access need the native library and real hardware.
+Between them: module loading and the `load_source` shim on both pysweepme
+generations, GUI-parameter parsing and unit labelling, 32-bit reconstruction and
+rollover, gate extraction, and the register orderings that throw if written
+wrong.
+
+They do **not** cover anything that talks to a device — `connect()`,
+`configure()`, `measure()`, `eStreamStart` onward, and every EF register access
+need the native library and real hardware. Passing means the drivers load and
+compute correctly against known inputs, not that they measure correctly.
 
 See each driver's README for what its own suite asserts, and for the
 SweepMe!-version compatibility story behind the `load_source` shim in both
