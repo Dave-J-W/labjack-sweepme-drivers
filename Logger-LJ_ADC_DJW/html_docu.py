@@ -50,5 +50,64 @@ html_driver_descript = f"""
     <li>T4 flex pins can also be set to analog in</li>
     <li>Pin name and functions can be found at {pin_names_hyperlink} and {hardware_hyperlink}
     </ul>
+
+    <p><b>Two hardware self-test tiers, one action each</b>, split by what has to
+    be cabled. Each writes a full report to the TEMP folder and reports a pass
+    count; each refuses rather than raising, and each restores every AIN range,
+    resolution and settling value it touched. Those <i>are</i> user
+    configuration - they persist in the device, so a measurement that followed
+    would otherwise inherit whatever the test left behind.</p>
+
+    <p>One action per tier rather than a dropdown, because an action takes no
+    arguments and a message box cannot return an answer: <b>clicking the tier is
+    the consent.</b> Tier 2 drives DAC0, which should not happen because a
+    setting was left somewhere.</p>
+
+    <p>Action: <b>run_self_test</b> - tier 1, seconds, <b>no cabling, drives
+    nothing</b></p>
+    <p>Run this first. It touches no DAC and changes no pin direction, so it is
+    safe on a rig you have not re-cabled. On a <b>T7</b> it is still a real
+    known-answer test, because the device carries its own references internally:
+    <b>AIN15 is connected to GND</b> and <b>AIN14 is the die temperature
+    sensor</b>, neither brought out to a terminal. So a grounded channel reading
+    ~0 V and a plausible die temperature are both checkable with nothing plugged
+    in.</p>
+    <p>The section with real physical content is the <b>resolution index against
+    measured noise</b>: repeated reads of the internally grounded channel measure
+    the ADC's own noise, so a higher index should be measurably quieter <i>and</i>
+    measurably slower. If it is neither, the index is being accepted but not
+    acted on - which no single reading would ever reveal.</p>
+    <p>Also: identity and firmware; every range and resolution register written
+    then <b>read back</b> (the device substitutes the nearest supported value
+    rather than refusing, so a range that did not take is invisible otherwise,
+    and it scales every reading on that channel); the configured channels, with
+    railed or suspiciously identical ones called out; and DIO states read from
+    the DIO_DIRECTION and DIO_STATE bitfields rather than pin by pin, because
+    reading a pin through the base class <i>switches it to input</i> and would
+    stop whatever it was driving. On a T4 the internal-reference sections are
+    skipped rather than failed.</p>
+
+    <p>Action: <b>run_self_test_loopback</b> - tier 2, seconds, <b>needs a jumper
+    DAC0 to AIN0</b></p>
+    <p><b>This drives DAC0</b> (and DAC1 if the optional second jumper, DAC1 to
+    AIN1, is fitted). Disconnect anything else on them first. It probes for the
+    jumper rather than asking - stepping the DAC and watching the input follow -
+    and stops without changing anything if the input does not respond. Stepping
+    it is the point: a floating input can sit at any voltage, including one that
+    looks like a correct reading, so only a <i>change</i> proves the cable.</p>
+    <p>Covers a voltage ladder with a straight-line fit for gain and offset, and
+    the same voltage read on two ranges - which is the check that the range
+    register does anything, since a range accepted but not applied looks sane on
+    the widest range and is wrong by the range ratio on any other. With the
+    optional second jumper it also drives the two channels to opposite ends and
+    swaps them, which catches a crossed pair where two independent readings
+    would not.</p>
+    <p><b>Read tier 2's numbers as the DAC's, not the ADC's.</b> The DAC is the
+    weaker half of the loop: 12-bit over 0-5 V with percent-level absolute
+    accuracy, where the ADC resolves far finer. A gain error of a percent is
+    normal and is the DAC's; a gain of 0.5 or 2.0 would be a range or reference
+    fault, which is what the bounds are set to catch. And because both halves are
+    the same device sharing one reference, a reference error cancels here and is
+    invisible - absolute accuracy needs an external calibrator.</p>
     <p>&nbsp;</p>
     """

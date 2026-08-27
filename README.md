@@ -79,6 +79,7 @@ reach a device is driven by fakes.
 ```bash
 python Logger-LJ_ADC_DJW/tests/test_load_source_shim.py
 python Logger-LJ_ADC_DJW/tests/test_driver_loads.py
+python Logger-LJ_ADC_DJW/tests/test_selftest_action.py
 python Logger-LJ_DJW_Counter/tests/test_load_source_shim.py
 python Logger-LJ_DJW_Counter/tests/test_driver_loads.py
 python Logger-LJ_DJW_Counter/tests/test_measure.py
@@ -87,7 +88,13 @@ python Logger-LJ_DJW_Counter/tests/test_frontends.py
 python Logger-LJ_DJW_Counter/tests/test_t7_stream.py
 python Logger-LJ_DJW_Counter/tests/test_deadtime.py
 python Logger-LJ_DJW_Counter/tests/test_loopback_selftest.py
+python Logger-LJ_DJW_Counter/tests/test_selftest_action.py
 ```
+
+On this machine there is no `python` on PATH and the pure-logic suites want both
+3.9 and 3.12; [`docs/TESTING.md`](docs/TESTING.md) has the interpreters, a
+copy-pasteable run-all block, and the **bench validation** half that needs real
+hardware.
 
 Between them: module loading and the `load_source` shim on both pysweepme
 generations, GUI-parameter parsing and unit labelling, 32-bit reconstruction and
@@ -100,6 +107,15 @@ They do **not** cover anything that talks to a device — `connect()`,
 `configure()`, `measure()`, `eStreamStart` onward, and every EF register access
 need the native library and real hardware. Passing means the drivers load and
 compute correctly against known inputs, not that they measure correctly.
+
+**Both drivers now carry tiered hardware self-tests for that half**, exposed as
+SweepMe! actions and split by what has to be cabled. The first tier of each needs
+no cabling and drives nothing, and both still manage real known-answer tests,
+because a T7 carries its own references: `CORE_TIMER` is a 40 MHz ramp in the
+counter driver's scan list, and `AIN15`/`AIN14` are an internal ground and a die
+temperature sensor for the ADC driver. Higher tiers add one jumper each —
+FIO0 to a counter pin, or DAC0 to AIN0 — and probe for it rather than asking.
+See each driver's README.
 
 See each driver's README for what its own suite asserts, and for the
 SweepMe!-version compatibility story behind the `load_source` shim in both

@@ -34,7 +34,7 @@ specifically because behaviour differs between those two.
 
 ## The venv, for anything that imports the driver
 
-Four of the suites load `main.py` through `pysweepme.DeviceManager`, so they need
+Five of the suites load `main.py` through `pysweepme.DeviceManager`, so they need
 it installed. Build a throwaway venv from the 3.9 interpreter:
 
 ```bash
@@ -170,6 +170,7 @@ for t in test_load_source_shim test_driver_loads test_measure test_selftest_acti
 done
 run "$PY312" Logger-LJ_ADC_DJW/tests/test_load_source_shim.py
 run "$V"     Logger-LJ_ADC_DJW/tests/test_driver_loads.py
+run "$V"     Logger-LJ_ADC_DJW/tests/test_selftest_action.py
 echo "OVERALL: $([ $fail -eq 0 ] && echo PASS || echo FAIL)"
 ```
 

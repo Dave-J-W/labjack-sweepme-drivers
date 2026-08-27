@@ -44,6 +44,7 @@ driver for high-speed counter reads — see [Counters](#counters) below.
 | `Labjack_T_Series_BaseClass.py` | `LabjackBaseClass` — LJM session handling, pin IO, EF and counter setup |
 | `ljm_constants_wrapped.py` | Pin-name tables, EF function descriptors, per-model pin maps |
 | `html_docu.py` | The HTML description string shown in the SweepMe! GUI |
+| `selftest.py` | The two hardware self-test tiers behind the actions, the `Report` accumulator, the busy-refusal rule and the save/restore of every AIN setting. Loaded separately so a fault in it costs two buttons rather than the driver |
 | `libs/labjack/ljm/` | Vendored LabJack LJM Python wrapper (`labjack-ljm==1.21.0`), bundled so the driver folder is self-contained |
 | `examples/test.py` | Standalone `pysweepme` usage example, no SweepMe! GUI needed |
 | `tests/` | Load and configuration-parsing checks, no hardware needed — see [`tests/README.md`](tests/README.md) |
@@ -189,6 +190,94 @@ and skips with a message if `pysweepme` is absent.
 What is *not* covered anywhere: anything that talks to a LabJack. `connect()`,
 `configure()`, `measure()` and the EF register writes need the native LJM
 library and real hardware.
+
+## Hardware self-test
+
+`tests/` checks that the driver loads and that its GUI parsing and unit
+labelling are right. It cannot check anything about a real device: that the range
+and resolution registers take effect, that the resolution index buys any noise,
+that a reading corresponds to a voltage at all. Two actions close that out.
+
+| Action | Tier | Cabling | Drives anything? |
+|---|---|---|---|
+| `run_self_test` | 1 | **none** | **no** |
+| `run_self_test_loopback` | 2 | jumper DAC0 → AIN0, optionally DAC1 → AIN1 | yes — DAC0, and DAC1 if jumpered |
+
+Each writes a report to the `TEMP` folder and reports a pass count in a message
+box. Each refuses rather than raising, and each restores every AIN range,
+resolution and settling value it touched, plus both DACs.
+
+**Restoring matters more here than on the counter driver.** Its `DIO_EF`
+registers are acquisition scratch the driver rewrites before every measurement;
+AIN range, resolution and settling are *user configuration* that persists in the
+device, so a measurement following an unrestored self-test would silently inherit
+whatever was left behind. Both DACs go back to the values they held on entry, not
+to zero — zero is not a safe default if something was being driven deliberately.
+
+### Tier 1 works because the T7 has internal references
+
+It drives nothing and changes no pin direction, so it is safe on a rig you have
+not re-cabled. It is still a real known-answer test, because two channels are
+wired internally and brought out to no terminal:
+
+- **`AIN15` is connected to GND.** A grounded channel reading ~0 V is the ADC's
+  offset, measured with nothing plugged in and nothing external able to affect
+  it.
+- **`AIN14` is the die temperature sensor**, also readable as
+  `TEMPERATURE_DEVICE_K`. A plausibility band, not a calibration — the T7 runs
+  5–15 K above the room — but a reading near 0 K means the reference path is
+  wrong, and that would corrupt every AIN reading too, since they share it.
+
+The section with real physical content is **resolution index against measured
+noise**. Repeated reads of the grounded channel measure the ADC's own noise, so a
+higher index should be measurably *quieter* and measurably *slower*. Both are
+checked, and the timing is the independent evidence: an index that changed
+nothing would also cost nothing. If it is quiet-but-instant, the index is being
+accepted and not acted on — which no single reading reveals.
+
+Two more that are worth knowing:
+
+- **Registers are read back after writing.** The device substitutes the nearest
+  supported value rather than refusing, so a range that did not take is
+  invisible — and it scales every reading on that channel.
+- **DIO states come from the `DIO_DIRECTION` and `DIO_STATE` bitfields**, not
+  from reading pins one by one. Reading a pin through the base class *switches it
+  to input*, which would stop whatever it was driving. A test must not do that.
+
+On a T4 the internal-reference sections are skipped, not failed: `AIN14`/`AIN15`
+are T7-only.
+
+### Tier 2 turns the device into its own voltage source
+
+It probes for the jumper by stepping the DAC and watching the input follow.
+Stepping is the point — a floating input can sit at any voltage, including one
+that looks like a correct reading, so only a *change* proves the cable.
+
+The probe asks **only whether the input responded**, deliberately not whether it
+responded accurately. An earlier version required the response to be within 25 %
+of the step, which meant a jumper that was present behind a half-gain fault got
+reported as "no jumper" — sending you to check a cable that was fine while the
+real fault went unnamed. Presence and accuracy are separate questions; the ladder
+answers the second.
+
+Then: a voltage ladder with a straight-line fit, so gain and offset are separated
+rather than lumped into a residual; and **the same voltage read on two ranges**,
+which is the check that the range register does anything. A range accepted but
+not applied looks sane on the widest range and is wrong by the range ratio on any
+other. With the optional second jumper, both channels are driven to opposite ends
+and then swapped — a crossed pair passes one direction and fails the other, which
+two independent readings would never show.
+
+**Read tier 2's numbers as the DAC's, not the ADC's.** The DAC is the weaker half
+of the loop: 12-bit over 0–5 V (1.22 mV/LSB) with percent-level absolute
+accuracy, where the ADC on ±10 V resolves far finer. A gain error of a percent is
+a normal DAC and is tolerated; a gain of 0.5 or 2.0 is a range or reference fault,
+and that is what the bounds are set to catch.
+
+What tier 2 still cannot do, stated rather than implied: **absolute accuracy.**
+Both halves are the same device sharing one reference, so a reference error
+cancels in this loop and is invisible. It also cannot reach the ranges below ±1 V
+or any negative voltage, because the DAC is unipolar 0–5 V.
 
 ## Reference
 

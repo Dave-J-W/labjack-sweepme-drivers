@@ -1,6 +1,6 @@
 # Tests
 
-Two scripts, no test framework, no repo dependencies. They exist because this
+Three scripts, no test framework, no repo dependencies. They exist because this
 driver has to load its base class from a path, and the supported way to do that
 differs across the SweepMe! versions it must run on — see
 [SweepMe! and Python compatibility](../README.md#sweepme-and-python-compatibility).
@@ -65,10 +65,47 @@ python -m venv /tmp/v156
 On Windows the venv puts the interpreter at `\Scripts\python.exe` rather than
 `/bin/python`.
 
+## `test_selftest_action.py`
+
+Drives both hardware self-test tiers against a fake T-series device. The fake is
+honest about the two things the tiers rest on: its internally grounded channel
+returns noise whose amplitude falls with the resolution index, and reads take
+longer at a higher index, so the tier-1 noise section exercises real pass/fail
+logic rather than always agreeing. Its DACs are optionally jumpered to AIN0/AIN1
+with a settable gain and offset, so a known converter fault can be injected and
+the ladder checked for catching it.
+
+Two fake behaviours are load-bearing and easy to get wrong:
+
+- **Config registers must be answered before the voltage branch.** `AIN0_RANGE`
+  also `startswith("AIN")`; answering it with a voltage made every read-back and
+  every restore look broken.
+- **Busy-wait, do not sleep,** for the per-read cost. Windows' sleep granularity
+  is ~15 ms, so `sleep(2e-5)` and `sleep(1.6e-4)` both take about 15 ms and the
+  ordering the timing check looks for vanishes.
+
+Also covers: tier 1 driving nothing and changing no pin direction, the busy
+refusals including the inverted `is_run_stopped` sense, the jumper probe
+distinguishing a missing cable from a plausible floating reading, a T4 skipping
+the T7-only sections rather than failing, every AIN setting and both DACs
+restored against a full snapshot, a stale `selftest.py` costing two buttons
+rather than the driver, and the report keeping its failure reason.
+
+Needs `pysweepme` and `numpy`; skips cleanly without them.
+
+```bash
+python tests/test_selftest_action.py
+```
+
 ## What is not covered
 
 Anything that talks to a LabJack. `connect()`, `configure()`, `measure()`, and
 every EF register read and write need the native LJM library and real hardware.
-Both scripts stop short of that boundary deliberately, so they can run anywhere;
-passing them says the driver loads and parses its configuration correctly, not
-that it measures correctly.
+All three scripts stop short of that boundary deliberately, so they can run
+anywhere; passing them says the driver loads, parses its configuration correctly
+and drives its own self-test logic correctly — not that it measures correctly.
+
+For that last part there are the two self-test **actions**, which do need a
+device: `run_self_test` needs no cabling at all and `run_self_test_loopback`
+needs one jumper. See
+[Hardware self-test](../README.md#hardware-self-test) in the driver README.

@@ -72,6 +72,17 @@ Labjack_T_Series_BaseClass = load_source(driver_name + ".BaseClass",
 
 html_docu = load_source(driver_name + ".html_docu", main_path + os.sep + "html_docu.py")
 
+# The tiered hardware self-test. Loaded the same driver-qualified way, but
+# separately guarded: it is a convenience for the bench, not part of measuring,
+# so a syntax error or a missing file there must cost the user two buttons
+# rather than the whole driver.
+try:
+    selftest = load_source(driver_name + ".selftest", main_path + os.sep + "selftest.py")
+    selftest_error = ""
+except Exception as _exc:  # noqa: BLE001 - the driver must load without it
+    selftest = None
+    selftest_error = str(_exc)
+
 import numpy as np
 
 
@@ -80,6 +91,14 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         Only semantic functions are called by SweepMe!"""
 
     description = html_docu.html_driver_descript
+
+    # Buttons SweepMe! renders for this driver, cheapest first.
+    #
+    # One self-test action per tier, split by what has to be cabled: tier 1 needs
+    # nothing and drives nothing, tier 2 drives DAC0 and needs a jumper to AIN0.
+    # Clicking the tier is the consent -- an action takes no arguments, so there
+    # is no other way to obtain it.
+    actions = ["run_self_test", "run_self_test_loopback"]
 
     def __init__(self):
         super().__init__()
@@ -258,3 +277,81 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         """
         """
         return list(self.results)
+
+    # -- hardware self-test actions --
+
+    def _ljm(self):
+        """The LJM module the driver is actually using.
+
+        Reached through the base class at call time, not captured at import, so
+        the suite's fake injection (base.ljm = FakeLJM()) reaches selftest.py too.
+        """
+        return Labjack_T_Series_BaseClass.ljm
+
+    def _run_self_test(self, tier, runner_name, needs_dac):
+        """Shared body for both self-test actions: refuse, run, report.
+
+        Thin on purpose. Everything substantive lives in selftest.py, so that a
+        syntax error or a missing file there costs the user two buttons rather
+        than the whole driver.
+        """
+        try:
+            if selftest is None:
+                self.message_box(
+                    f"{self.shortname}: the self-test module could not be loaded, so "
+                    f"this action is unavailable ({selftest_error}). The driver itself "
+                    f"is unaffected. Check that selftest.py is present next to main.py "
+                    f"in the driver folder.")
+                return
+
+            refusal = selftest._refuse_if_busy(self, needs_dac=needs_dac)
+            if refusal:
+                self.message_box(f"{self.shortname} {tier}: {refusal}.")
+                return
+
+            report, path = getattr(selftest, runner_name)(self)
+
+            summary = (f"{self.shortname} {tier}: "
+                       f"{report.passed}/{report.checks} checks passed.")
+            if report.aborted:
+                summary += ("\n\nSTOPPED EARLY -- nothing below the failure point ran, "
+                            "and every setting was restored.")
+            if report.failures:
+                shown = report.failures[:5]
+                summary += "\n\nFailed:\n" + "\n".join(f"  - {f}" for f in shown)
+                if len(report.failures) > len(shown):
+                    summary += f"\n  ... and {len(report.failures) - len(shown)} more."
+            if path:
+                summary += f"\n\nFull report:\n  {path}"
+            elif report.write_error:
+                summary += (f"\n\nThe report file could not be written "
+                            f"({report.write_error}); the checks above are all there is.")
+            self.message_box(summary)
+        except Exception as exc:  # noqa: BLE001 - an action must never raise
+            self.message_box(
+                f"{self.shortname} {tier}: the self-test stopped with an error ({exc}). "
+                f"AIN ranges and resolutions may be left as the test set them -- run "
+                f"one measurement point, which rewrites them from the GUI, before "
+                f"relying on the device.")
+
+    def run_self_test(self):
+        """Tier 1: no cabling change, and nothing is driven. Seconds.
+
+        On a T7 this is a real known-answer test with nothing plugged in, because
+        AIN15 is internally grounded and AIN14 is the die temperature sensor:
+        offset, plausibility of the reference, and whether the resolution index
+        actually buys noise. Also reads back every range and resolution register,
+        reports the configured channels, and shows DIO states without changing
+        any pin direction. See docs/TESTING.md.
+        """
+        self._run_self_test("self-test tier 1", "run_tier1", needs_dac=False)
+
+    def run_self_test_loopback(self):
+        """Tier 2: needs a jumper from DAC0 to AIN0. Seconds.
+
+        **Drives DAC0** (and DAC1 if the optional second jumper is fitted), so
+        disconnect anything else on them first. Probes for the jumper and stops
+        without changing anything if it is absent. Gain, offset, linearity and
+        range agreement -- bounded by the DAC's accuracy, not the ADC's.
+        """
+        self._run_self_test("self-test tier 2", "run_tier2", needs_dac=True)
