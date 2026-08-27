@@ -128,51 +128,90 @@ html_driver_descript = f"""
     <ul>
     </ul>
 
-    <p><i>Advanced - loopback self-test.</i> Inputs to the
-    <b>run_loopback_selftest</b> action below; they have no effect on a
-    measurement. The defaults are the ones to start with.</p>
+    <p><i>Advanced - loopback self-test.</i> Inputs to the two loopback actions
+    below; they have no effect on a measurement. The defaults are the ones to
+    start with.</p>
     <ul>
     <li><b>Self-test PWM pin</b> - which output drives the test signal. FIO0 is on the
     screw terminals and is the easiest jumper to the DB15 counter pins. Only FIO0 and
-    FIO2-FIO5 can do PWM Out on a T7.</li>
-    <li><b>Self-test scope</b> - how much to run. The runtime is in the label because the
-    options differ by two orders of magnitude.
-    <ul>
-      <li><i>acquisition chain (~5 s)</i>: plumbing and gate scaling. Validates the
-      counter enable, the 32-bit reconstruction, the stream differencing and
-      scans_per_gate against a count the crystal fixes exactly. <b>The default, and
-      normally all you need.</b></li>
-      <li><i>and rollover (~4 min)</i>: also runs past CORE_TIMER's 107.4 s wrap, so the
-      modular-difference path is exercised for real rather than reasoned about.</li>
-      <li><i>and width ladders (~5 min)</i>: also sweeps period, high time and low time
-      to measure min_period, min_high and min_low. Only needed if you suspect edges are
-      being missed - see the note on completeness below.</li>
-    </ul></li>
+    FIO2-FIO5 can do PWM Out on a T7. <b>This pin is driven as an output</b> by tiers 2
+    and 3, so do not point it at anything that matters.</li>
     <li><b>Self-test cable</b> - short_jumper or production. Recorded in the result file
     so a dead time measured on a jumper can never be applied to a different
     installation.</li>
-    <li><b>Self-test rollover in s</b> - duration of the rollover test. Must exceed
-    107.4 s to cross the CORE_TIMER wrap at all; the driver says so if it does not.</li>
+    <li><b>Self-test rollover in s</b> - duration of the tier-3 rollover test. Must
+    exceed 107.4 s to cross the CORE_TIMER wrap at all; below that the report says the
+    modular-difference path was not exercised rather than claiming a pass.</li>
     </ul>
 
-    <p>Action: <b>run_loopback_selftest</b></p>
+    <p><b>Three self-test tiers, one action each.</b> They are split by what has to be
+    cabled, cheapest first. Each writes a full report to the TEMP folder and reports a
+    pass count; each refuses rather than raising, and restores the safe state - all three
+    clocks disabled, no counter enabled - on the way out.</p>
+
+    <p>One action per tier rather than one action and a scope dropdown, because an action
+    takes no arguments and a message box cannot return an answer: <b>clicking the tier is
+    the consent.</b> Tiers 2 and 3 drive an output pin and want the PMT off the counter
+    terminal, which should not happen because a dropdown was left on last week's
+    setting.</p>
+
+    <p>Action: <b>run_self_test</b> - tier 1, seconds, <b>no cabling change</b></p>
+    <p>The one to run first, and the only one that is safe to run on a rig you have not
+    re-cabled: it <b>never touches an output pin</b>, because FIO0 may be driving
+    apparatus. It can still do a real known-answer test, because the T7 carries its own
+    reference - CORE_TIMER is a 40 MHz ramp arriving through the scan list, so the
+    timebase, the 32-bit reconstruction and the gate arithmetic are all checkable with
+    <b>no signal present at all</b>.</p>
+    <p>Covers: firmware against the 1.0071 streaming minimum; whatever was already
+    enabled on entry (Clock0 is enabled by T7 factory default and blocks <i>both</i>
+    CIO0 and CIO1, which is the classic reason this rig counts zero with no error);
+    the clock preamble's read-back; counter enable; requested against achieved scan
+    rate; CORE_TIMER against the host clock; STREAM_DATA_CAPTURE_16 placement via the
+    timer ramp; the scan clock and CORE_TIMER agreeing on the gate length to better
+    than 1e-4; dropped samples over a sustained read; the quiescent count rate; and the
+    counting-time plan recomputed against the rate the device actually achieved.</p>
+
+    <p>Action: <b>run_self_test_loopback</b> - tier 2, ~5 s, <b>needs one jumper</b></p>
     <p>Jumper the selected PWM pin to the active channel's counter pin and the T7 becomes
     its own signal generator. Source and gate then share the same 80 MHz crystal, so the
     expected count is an exact integer and any discrepancy is the acquisition chain
-    losing or duplicating edges rather than noise.</p>
-    <p><b>Offline maintenance only.</b> It needs a DIO_EF clock, and that clock blocks one
-    of the counters. It refuses to run without an open connection, while a measurement is
-    configured, or while the other channel's counter is enabled, and it disables the PWM,
-    the counter and all three clocks when it finishes. Disconnect the PMT from the counter
-    terminal first.</p>
-    <p>Results are written to <i>loopback_selftest_&lt;channel&gt;.json</i> in the driver
-    folder, and a one-line summary is reported. If plumbing returns about zero counts the
-    jumper is missing, the pin is wrong, or a clock is conflicting; about half or double
-    means the 32-bit recombination is wrong; more than expected means ringing on the
-    jumper, which is worth fixing because it mimics negative dead time.</p>
-    <p>Note the loopback drives an FIO output (~550 ohm) into a CIO input (~180 ohm), so
-    it is about 3x slower than a real 50 ohm driver. Any min_high or min_low it reports is
-    a conservative <b>upper bound</b>, not the dead time.</p>
+    losing or duplicating edges rather than noise. Only a pulse train can prove the
+    counter registers real edges, which is the one thing tier 1 cannot reach.</p>
+    <p><b>It probes for the jumper rather than asking.</b> It measures with the PWM off,
+    then on: the difference is the jumper. Comparing the two rather than looking for
+    "any counts" is what lets it tell a PMT left on the terminal apart from the loopback
+    - a detector produces plenty of counts, and a naive probe would report a cable that
+    is not there. If the jumper is missing it names both pins and stops without changing
+    anything else.</p>
+    <p>The gate is pinned to 0.1 s for both loopback tiers, whatever the measurement is
+    set to, so the expected counts are always the documented ones: 10 000 for the
+    plumbing test. If plumbing returns about zero counts the pin is wrong or a clock is
+    conflicting; about half or double means the 32-bit recombination is wrong; more than
+    expected means ringing on the jumper, which is worth fixing because it mimics
+    negative dead time. The tolerance is two-sided for that reason.</p>
+
+    <p>Action: <b>run_self_test_loopback_full</b> - tier 3, ~9 min, <b>same jumper</b></p>
+    <p>Tier 2 plus the two things that take time: a run past CORE_TIMER's 107.4 s wrap,
+    so the modular difference is exercised for real rather than reasoned about; and the
+    period, high-time and low-time ladders, which measure min_period, min_high and
+    min_low. The last of those is the counter re-arm interval, and it is the term that
+    actually enters tau.</p>
+    <p>The report says whether the result is <b>worth adopting</b>, which is not obvious.
+    The recommended tau band keeps the 25 ns synchroniser floor as its lower bound, so
+    the band only narrows if min_low lands near that floor: about 25 ns gives +/-13 ns
+    and is the real win, 50 ns gives +/-25 ns and barely beats the a-priori +/-32 ns, and
+    past roughly 90 ns <b>calibrating is worse than not</b> and the report says so. The
+    loopback drives an FIO output (~550 ohm) into a CIO input (~180 ohm), about 3x slower
+    than a real 50 ohm driver, so a 50 ns min_low is plausible from the cable alone.
+    Shorten the jumper and run again. Any min_high or min_low is a conservative
+    <b>upper bound</b>, not the dead time.</p>
+    <p>Both loopback tiers also write <i>loopback_selftest_&lt;channel&gt;.json</i> next
+    to the driver, which is the machine-readable artifact; the cable field gates whether
+    it may ever seed tau for a different installation.</p>
+    <p><b>Offline maintenance only.</b> Tiers 2 and 3 need a DIO_EF clock, and that clock
+    blocks one of the counters. All three tiers refuse without an open connection or
+    while a measurement is configured. Disconnect the PMT from the counter terminal
+    before the loopback tiers, and reconnect it afterwards.</p>
 
     <p>Outputs, per gate:</p>
     <ul>

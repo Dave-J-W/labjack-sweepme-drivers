@@ -96,7 +96,7 @@ the measurement, and nothing is ever reset so there is no blind window. `dt_s` c
 scan clock, with `CORE_TIMER` kept as an independent check on it. Rationale and register-level detail
 in [docs/](../docs/).
 
-Four modules do the work:
+Five modules do the work:
 
 | Module | Contents |
 |---|---|
@@ -104,8 +104,9 @@ Four modules do the work:
 | [`t7_stream.py`](t7_stream.py) | Pure arithmetic — 32-bit reconstruction, wrapped differences, gate extraction, and `plan_gates()`, which turns one counting time into a gate and a gate count — plus `StreamCounter`: clock preamble, counter enable with read-back, gate-boundary control, and `eStreamStart`/`eStreamRead` with the LJM module injected so it can be tested against a fake |
 | [`deadtime.py`](deadtime.py) | Type I and type II correction, exact uncertainty bands, the thirteen per-gate columns, and the per-gate guards |
 | [`loopback_selftest.py`](loopback_selftest.py) | PWM→counter loopback: pin/clock validation, the three test ladders, the teardown-and-rebuild PWM sequence, and the JSON calibration sidecar |
+| [`selftest.py`](selftest.py) | The three hardware self-test tiers behind the actions, the `Report` accumulator that writes the report file, the busy-refusal rule and the safe-state teardown. Loaded separately from the rest so a fault in it costs three buttons rather than the driver |
 
-All four live here rather than in `Labjack_T_Series_BaseClass.py` deliberately.
+All five live here rather than in `Labjack_T_Series_BaseClass.py` deliberately.
 SweepMe! loads a driver folder as a self-contained unit, so a module at the
 repository root would simply not exist once the folder is copied into the
 `Drivers` directory — and the base class stays byte-identical to upstream and to
@@ -149,8 +150,9 @@ installed.
 | `Dead-time model` | Defaults to the channel's own, except that channel B withholds it — see below. `none` records uncorrected rates |
 | `Allow provisional tau` | Required for the SR400 |
 
-*Advanced — loopback self-test.* Inputs to `run_loopback_selftest`; no effect on
-a measurement.
+*Advanced — loopback self-test.* Inputs to the two loopback actions; no effect on
+a measurement. `Self-test scope` is gone — there is one action per tier now, see
+[the self-test tiers](#the-self-test-tiers).
 
 Five parameters were removed, each because the stream path makes it unnecessary
 rather than because it was dropped:
@@ -489,6 +491,90 @@ and the pulse stretcher were already fitted, which made the front-end dropdown
 decorative. Stating 100 ns and 3.3 V composes τ = 137 ns, type I by construction,
 and `initialize()` accepts it.
 
+### The self-test tiers
+
+The host suites in `tests/` prove the driver's arithmetic against fakes built
+from the same documents the driver was written from. They cannot prove that the
+clock preamble takes effect, that `CORE_TIMER` really runs at 40 MHz, that
+`STREAM_DATA_CAPTURE_16` is where the datasheet says, or that the host keeps up
+with the stream. Three actions close those out, split by what has to be cabled.
+
+| Action | Tier | Cabling | Runtime |
+|---|---|---|---|
+| `run_self_test` | 1 | **none** — and no output pin is touched | seconds |
+| `run_self_test_loopback` | 2 | one jumper, FIO0 → the channel's counter pin | ~5 s |
+| `run_self_test_loopback_full` | 3 | the same jumper | ~9 min |
+
+Each writes a full report to the `TEMP` folder and reports a pass count in a
+message box. Each refuses rather than raising, and each restores the *safe*
+state on the way out — all three clocks disabled and no counter enabled.
+
+**One action per tier, not one action and a scope dropdown.** An action takes no
+arguments and `message_box` cannot return an answer, so clicking the tier is the
+only way to obtain consent — and tiers 2 and 3 drive an output pin and want the
+PMT off the counter terminal, which should not happen because a dropdown was
+left on last week's setting. `Self-test scope` is therefore retired.
+
+#### Tier 1 is the one worth having by default
+
+It needs no cabling and **never touches an output pin**, deliberately: FIO0 may
+be driving apparatus, so a test you might run on an unmodified rig must not
+assume otherwise.
+
+It can still do a real known-answer test, because the T7 carries its own
+reference. `CORE_TIMER` is a 40 MHz ramp arriving through the scan list, so the
+timebase, the 32-bit reconstruction and the gate arithmetic are all checkable
+**with no signal present at all**:
+
+- **Timebase.** `CORE_TIMER` against the host clock. Bounds rather than measures
+  the crystal — the interval is host-timed — but a core/1 vs core/2 mix-up would
+  show as 100 %, which is the failure worth catching.
+- **32-bit reconstruction.** A misplaced `STREAM_DATA_CAPTURE_16` puts the high
+  half of one register against the low half of another, so the reconstructed
+  timer comes out wrong by a factor of thousands. The loopback proves the same
+  path via counts, but needs a cable to do it.
+- **Gate length.** `dt_s` from the scan clock against `dt_check_s` from
+  `CORE_TIMER`, which is the `TIMING_FAULT` rule exercised on real hardware.
+- **State found on entry.** Clock0 is enabled by T7 factory default and blocks
+  *both* CIO0 and CIO1, which is the single most common reason this rig counts
+  zero with no error at all. Reported rather than silently fixed.
+- Plus firmware against the 1.0071 streaming minimum, counter enable with
+  read-back, requested against achieved scan rate, dropped samples over a
+  sustained read, the quiescent count rate, and the counting-time plan
+  recomputed against the rate the device actually achieved.
+
+What it cannot establish is that the counter registers real edges. `CORE_TIMER`
+proves the scan list and the arithmetic; only a pulse train proves counting.
+
+#### The loopback tiers probe for the jumper rather than asking
+
+Tier 2 measures with the PWM **off**, then **on**. The difference is the jumper.
+
+Comparing the two rather than looking for "any counts" is the point: a PMT left
+on the counter terminal produces plenty of counts, and a naive probe would
+report a cable that is not there — after which every ladder would fail for the
+wrong reason. A high PWM-off count is reported as what it is, with the terminal
+named. If the jumper is missing, the action names both pins and stops without
+changing anything else.
+
+**The gate is pinned to 0.1 s for both loopback tiers**, whatever the
+measurement is set to, so the expected counts are always the documented ones —
+10 000 for the plumbing test. Before this the self-test reused the measurement's
+gate, which meant simple mode's derived 0.05 s silently halved every reference
+number.
+
+Tier 3 adds the two slow things: the run past `CORE_TIMER`'s 107.4 s wrap, and
+the width ladders. It also **judges the result**, which matters because the τ
+band it produces only narrows if `min_low` lands near the 25 ns synchroniser
+floor — see [what the loopback test is actually
+worth](#what-the-loopback-test-is-actually-worth). Past roughly 90 ns,
+calibrating is worse than not, and the report says so rather than printing
+numbers and leaving it to the reader.
+
+If the rollover duration is cut below the 107.4 s wrap, the report says the
+modular-difference path was **not** exercised rather than claiming a pass. That
+is why the duration is a GUI parameter — the test suite cuts it to 0.2 s.
+
 ### What the loopback test is actually worth
 
 Less than its headline suggests for τ, and more than its headline suggests
@@ -601,12 +687,21 @@ Not covered: anything that talks to a LabJack. `connect()`, the real
 the native library and hardware. Passing means the driver loads, and computes
 correctly against known inputs — not that it counts correctly.
 
-For that half there is a step-by-step bench checklist:
+For that half there are the three self-test actions — see
+[the self-test tiers](#the-self-test-tiers) — and a step-by-step bench
+checklist,
 [**Bench validation on real hardware**](../docs/TESTING.md#bench-validation-on-real-hardware)
-in `docs/TESTING.md`. Steps 1–8 need only a jumper wire and no PMT — which pin
-to jumper (not the one you would guess), the exact counts the loopback must
-return, how to read the failure diagnoses, and the `min_low` threshold past
-which calibrating is worse than not. Only step 9 needs a detector.
+in `docs/TESTING.md`. Steps 1–7 need no PMT and **step 4 needs no cabling at
+all**: which pin to jumper (not the one you would guess), the exact counts the
+loopback must return, how to read the failure diagnoses, and the `min_low`
+threshold past which calibrating is worse than not. Only step 8 needs a
+detector.
+
+The suites also cover the self-test itself, against the fakes: that each tier
+completes without raising, that tier 1 never touches an output pin, that the
+jumper probe tells a missing cable from a PMT left connected, that a stale or
+absent `selftest.py` costs three buttons rather than the driver, and that every
+tier leaves the clocks and counters disabled on the way out.
 
 `docs/TESTING.md` also covers how to run the suites above on this machine:
 there is no `python` on PATH, and the pure-logic suites want both 3.9 and 3.12.

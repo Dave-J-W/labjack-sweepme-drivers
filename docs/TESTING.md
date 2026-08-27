@@ -130,10 +130,24 @@ Then set what `connect()` would normally have set, because the tests skip it:
 ```python
 dev.handle   = 1
 dev.dev_type = "T7"                              # base class methods need it
-dev.infos    = {"FIRMWARE_VERSION": 1.0300}      # initialize() checks it
+dev.infos    = {"dev_type": "T7", "SN": 470012345, "CNXN": "USB",
+                "FIRMWARE_VERSION": 1.0300}      # initialize() checks it
 ```
 
 Forget `dev_type` and you get `KeyError: None` from deep inside the base class.
+`initialize()` needs only `FIRMWARE_VERSION`, but the tier-1 self-test tables the
+whole `get_infos()` dict and checks the model, so a bare firmware version makes
+it report "device reports as a T7 (got None)".
+
+Two things a fake needs for the self-test that a measurement never asks for:
+
+- **`CORE_TIMER` on a direct `eReadName`.** Tier 1 times it against the host
+  clock — outside the scan list entirely — so returning `registers.get(...)`
+  gives 0 twice and a measured 0 MHz. `test_selftest_action.py`'s fake derives it
+  from real elapsed time and wraps at 2³².
+- **Counts that are not from the PWM.** The tier-2 jumper probe has to tell a PMT
+  left on the terminal apart from the loopback, so the fake needs a
+  `quiescent_hz` it can add on top.
 
 ## Running everything
 
@@ -214,7 +228,8 @@ deliberately **do not cover** `connect()`, `configure()`, `measure()`,
 and a device, and are driven by fakes in the suites. So a green suite tells you
 the arithmetic is right, not that the T7 is counting.
 
-Work through this in order. Steps 1–8 need **no PMT**; only step 9 does.
+Work through this in order. Steps 1–7 need **no PMT**; only step 8 does.
+Step 4 needs no cabling change at all.
 
 ## Step 1 — the pin, which is the easy thing to get wrong
 
@@ -232,7 +247,7 @@ revisions of the design specified it, but it is not what is connected here.
 Note the inversion, which reads backwards: CIO0 is tested with Clock**2** and
 CIO1 with Clock**1**, because each counter is blocked by the *other* 16-bit
 clock. You do not choose the clock — `resolve_clock()` derives it from the
-counter pin, and `run_loopback_selftest` raises if it disagrees with the
+counter pin, and the loopback tiers refuse if it disagrees with the
 channel's declared `loopback_clock`. If you see that error, the jumper is on the
 wrong pin.
 
@@ -253,48 +268,72 @@ PWM Out on a T7; anything else raises.
    amplitude-dependent and no dead-time model describes it. 560 Ω puts 3.67 V at
    the pin.
 
-## Step 3 — set the gate explicitly, or the numbers will not match
+## Step 3 — get an open connection without a configured stream
 
-**This changed with the counting-time GUI and is the likeliest surprise.** The
-self-test reuses the measurement's gate — `run_loopback_selftest` passes
-`self.gate_s` straight through — and in simple mode that gate is *derived*. At
-the 1 s default it is 0.05 s, so the plumbing test expects **5 000** counts, not
-the 10 000 the reference below quotes.
-
-Pass/fail is still exact either way, because `expected` is computed from the gate
-the device actually reported. But for a reference bench run, pin it:
-
-- **`Simple mode` off**
-- **`Gate time in s` = 0.1**
-- `Scan rate in Hz` = 1000
-
-Then every figure below matches as written.
-
-## Step 4 — get an open connection without a configured stream
-
-There is a chicken-and-egg here. The action needs a device handle, but refuses to
-run while a measurement is configured, because it needs a DIO_EF clock and that
-clock blocks one of the counters. So:
+There is a chicken-and-egg here. Every tier needs a device handle, but refuses to
+run while a measurement is configured — tiers 2 and 3 need a DIO_EF clock, and
+that clock blocks one of the counters. So:
 
 1. Select the device in the sequencer.
 2. **Run one sweep point, then stop.** `unconfigure()` tears the stream down and
    leaves `self.stream = None`, while the handle stays open — exactly the state
-   the action wants.
-3. Invoke action `run_loopback_selftest`.
+   the actions want.
+3. Click the tier you want.
 
-It refuses, with a specific message, in three cases. All three mean what they
-say:
+Refusals arrive as a message box, never as an exception, and each names what to
+do:
 
 | Message contains | Cause |
 |---|---|
 | `open connection` | never connected; run a point first |
-| `concurrently` | a measurement is still configured; stop the sequencer |
-| `will block the counter on DIO…` | the **other** channel's counter is still enabled |
+| `stop the sequencer` | a measurement is still configured |
+| `being stopped` | a run is mid-teardown; let it finish |
+| `pick a different 'Self-test PWM pin'` | the PWM pin and the counter pin are the same (tiers 2–3 only) |
 
-## Step 5 — quick scope (~5 s): the two tests that must pass
+Note the `is_run_stopped()` asymmetry, which is easy to get backwards: it returns
+"the user asked for the current run to stop", **not** "a run is active". Outside
+a run it is simply `False`, so only `True` is meaningful — refusing on
+`not is_run_stopped()` would refuse every click on an idle device.
 
-`Self-test scope` = *acquisition chain (~5 s)*. The default, and normally all you
-need. Runs tests 1 and 2.
+## Step 4 — tier 1 first: `run_self_test`, seconds, no cabling
+
+Run this before touching a cable. It **never drives an output pin**, so it is
+safe on an unmodified rig, and it is the only tier you can run without deciding
+anything about FIO0.
+
+It tests against the T7's own reference rather than an injected signal:
+`CORE_TIMER` is a 40 MHz ramp arriving through the scan list, so the timebase,
+the 32-bit reconstruction and the gate arithmetic are all checkable **with
+nothing connected**. Sections, in order:
+
+| Section | What a failure means |
+|---|---|
+| device and firmware | below 1.0071 the timer registers cannot be streamed at all |
+| state found on entry | Clock0 enabled is the T7 factory default and blocks **both** CIO0 and CIO1 — reported, not silently fixed, because it explains any past zero-count run |
+| clock preamble takes effect | the preamble wrote but the register did not clear |
+| counter enable and stream start | usually a clock conflict: the enable write succeeds and the counter sits at zero, which is what the read-back catches |
+| timebase | `CORE_TIMER` vs the host clock. Bounds the crystal rather than measuring it, but a core/1 vs core/2 mix-up shows as 100 % |
+| 32-bit reconstruction | `STREAM_DATA_CAPTURE_16` misplaced — the reconstructed timer is then wrong by a factor of thousands, not a percent |
+| gate length | the scan clock and `CORE_TIMER` disagree by more than 1e-4, i.e. the `TIMING_FAULT` rule firing for real |
+| sustained read | LJM `-9999` sentinels: the device buffer overflowed and samples are gone |
+| quiescent count rate | **reported, never asserted.** With a detector attached this is its dark rate; with nothing attached it means a floating input or pickup |
+| gate plan | `plan_gates()` recomputed against the rate the device actually achieved |
+
+The quiescent rate is the one to read before going further: anything it sees adds
+to every loopback count in tiers 2 and 3, so the report says to disconnect the
+PMT if it is high.
+
+## Step 5 — tier 2: `run_self_test_loopback`, ~5 s, one jumper
+
+Runs the two tests that need an exactly-known pulse train. It probes for the
+jumper first — see step 5a — and stops without changing anything if it is
+missing.
+
+**The gate is pinned to 0.1 s** for both loopback tiers, whatever the
+measurement is set to, so the expected counts are always the documented ones.
+(Before this the self-test reused the measurement's gate, which meant simple
+mode's derived 0.05 s silently halved every reference number below. Fixed; no
+longer something to remember.)
 
 ### Test 1 — plumbing
 
@@ -327,7 +366,7 @@ to be caught, not fitted.
 | < 0.01 | jumper missing, wrong counter pin, or clock conflict | Check the jumper seats. Re-check step 1's pin. Clock0 is enabled by factory default and blocks **both** CIO0 and CIO1 |
 | ≈ 0.5 or ≈ 2.0 | 32-bit LSW/MSW recombination wrong, or `STREAM_DATA_CAPTURE_16` misplaced | A code fault, not a wiring one. The capture register must *immediately* follow each 32-bit register in the scan list |
 | > 1.0 | ringing or double counting on the jumper | Shorten the jumper. Worth fixing — it mimics negative dead time |
-| slightly < 1 | edges missed at this width or period | Run the full scope (step 7) to find where |
+| slightly < 1 | edges missed at this width or period | Run tier 3 (step 6) to find where |
 
 ### Test 2 — gate scaling
 
@@ -338,26 +377,41 @@ error, which test 1 alone cannot see because it uses a single gate length.
 
 Check `worst_abs_error_counts` in the summary. It should be **≤ ~1 count**.
 
-## Step 6 — rollover scope (~4 min): run this once
+## Step 5a — the jumper probe, which does not ask
 
-`Self-test scope` = *and rollover (~4 min)*. Adds test 3 on top of 1 and 2.
+Tier 2 measures with the PWM **off**, then **on**. The difference is the jumper.
+
+Comparing the two rather than looking for "any counts" is the whole point: a PMT
+left on the counter terminal produces plenty of counts, and a probe that just
+looked for counts would report a cable that is not there — after which every
+ladder below would fail for the wrong reason. A high PWM-off count is reported as
+what it is, with the terminal named.
+
+If the jumper is missing the action names both pins, says nothing else was
+changed, and stops. Nothing to interpret.
+
+## Step 6 — tier 3: `run_self_test_loopback_full`, ~9 min, same jumper
+
+One action, adding tests 3–6 to tier 2's. Everything below is part of it.
+
+### Test 3 — rollover
 
 `CORE_TIMER` is 32 bits at 40 MHz, so it wraps every **107.37 s**. The wrapped
 difference is reasoned about everywhere in this design; this is the only thing
 that exercises it for real.
 
 - Leave `Self-test rollover in s` at **210** — comfortably past one wrap. Below
-  107.4 s the modular path is never crossed, and the driver says so rather than
-  reporting a hollow pass.
+  107.4 s the modular path is never crossed, and the report says so explicitly
+  rather than claiming a pass. It does **not** fail in that case: the duration is
+  a GUI parameter precisely so it can be cut, and the suite cuts it to 0.2 s.
 - Expect `core_timer_wraps` **≥ 1** in the result.
 - The metric is the **worst single gate**, not an average: a rollover bug shows
   up as one wildly wrong gate, which an average would bury. Any gate off by
   **> 1.0 count** lands in `bad_gates` (first 10 kept) and fails the test.
 
-## Step 7 — width ladders (~5 min): only when you need them
+### Tests 4–6 — the width ladders
 
-`Self-test scope` = *and width ladders (~5 min)*. Adds tests 4–6. Needed if test
-1 came back slightly low, or if you want a measured τ instead of a
+Needed if test 1 came back slightly low, or if you want a measured τ instead of a
 datasheet-reasoned one.
 
 Three ladders, each holding one thing fixed so a shortfall is attributable:
@@ -399,7 +453,7 @@ for a real 50 Ω driver, so the path is about **3× slower than production**, an
 50 ns `min_low` is entirely plausible from the cable alone. Every `min_high` and
 `min_low` this test reports is a **conservative upper bound, not a dead time.**
 
-## Step 8 — the sidecar, and why the cable field is load-bearing
+## Step 7 — the sidecar, and why the cable field is load-bearing
 
 Results are written to `loopback_selftest_<channel>.json` in the driver folder,
 and a one-line summary is returned to the GUI. Keys: `schema`, `timestamp_utc`,
@@ -415,7 +469,7 @@ of merely being uncertain.
 `recommendations` always carries a `note` repeating the impedance caveat, so the
 number cannot travel without it.
 
-### Teardown — what the action guarantees
+### Teardown — what every tier guarantees
 
 On the way out, in a `finally` block so a mid-test failure cannot skip it:
 
@@ -427,7 +481,7 @@ On the way out, in a `finally` block so a mid-test failure cannot skip it:
 
 Then remove the jumper and reconnect the PMT.
 
-## Step 9 — what actually needs a real PMT
+## Step 8 — what actually needs a real PMT
 
 Only two things, and only one of them is a test.
 

@@ -80,6 +80,17 @@ deadtime = load_source(driver_name + ".deadtime", main_path + os.sep + "deadtime
 loopback = load_source(driver_name + ".loopback_selftest",
                        main_path + os.sep + "loopback_selftest.py")
 
+# The tiered hardware self-test. Loaded the same driver-qualified way, but
+# separately guarded: it is a convenience for the bench, not part of measuring,
+# so a syntax error or a missing file there must cost the user three buttons
+# rather than the whole driver.
+try:
+    selftest = load_source(driver_name + ".selftest", main_path + os.sep + "selftest.py")
+    selftest_error = ""
+except Exception as _exc:  # noqa: BLE001 - the driver must load without it
+    selftest = None
+    selftest_error = str(_exc)
+
 # Options that mean "whatever the channel table says", so the GUI does not have
 # to duplicate the per-channel defaults.
 FROM_CHANNEL = "as configured"
@@ -129,14 +140,12 @@ FANO_MIN_USEFUL_GATES = 10
 # it is the easiest jumper to the DB15 counter pins.
 PWM_PIN_OPTIONS = ["FIO0", "FIO2", "FIO3", "FIO4", "FIO5"]
 
-# Runtimes are in the labels because they differ by two orders of magnitude and
-# the choice is otherwise invisible until you are waiting.
-SCOPE_OPTIONS = {
-    "acquisition chain (~5 s)": loopback.SCOPE_QUICK,
-    "and rollover (~4 min)": loopback.SCOPE_ROLLOVER,
-    "and width ladders (~5 min)": loopback.SCOPE_FULL,
-}
-
+# The scope used to be a dropdown here, with its runtime in the label. It is now
+# one action per tier instead. An action takes no arguments and message_box
+# cannot return an answer, so clicking the tier is the only way the user can
+# consent to it -- and tiers 2 and 3 drive an output pin and want the PMT off the
+# counter terminal, which should not happen because a dropdown was left on a
+# setting from last week. The runtimes live in the action names' documentation.
 CABLE_OPTIONS = ["short_jumper", "production"]
 
 # Spellings of "leave it alone" accepted in the two signal-path text fields.
@@ -178,9 +187,23 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
 
     description = html_docu.html_driver_descript
 
-    # Callable from the SweepMe! GUI. Offline maintenance only -- it needs a
-    # DIO_EF clock, which blocks one of the counters.
-    actions = ["run_loopback_selftest", "verify_deadtime_branch"]
+    # Buttons SweepMe! renders for this driver, cheapest first.
+    #
+    # One self-test action per tier, split by what has to be cabled: tier 1 needs
+    # nothing and touches no output, tiers 2 and 3 need a jumper and drive FIO0.
+    # Clicking the tier is the consent -- an action takes no arguments, so there
+    # is no other way to obtain it, and a dropdown left on last week's setting is
+    # not consent to drive a pin.
+    #
+    # All of them are offline maintenance: tiers 2 and 3 need a DIO_EF clock,
+    # which blocks one of the counters, and they refuse while a measurement is
+    # configured.
+    actions = [
+        "run_self_test",
+        "run_self_test_loopback",
+        "run_self_test_loopback_full",
+        "verify_deadtime_branch",
+    ]
 
     def __init__(self):
         super().__init__()
@@ -242,7 +265,6 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
             "   ": None,
             "Advanced - loopback self-test": None,
             "Self-test PWM pin": PWM_PIN_OPTIONS,
-            "Self-test scope": list(SCOPE_OPTIONS),
             "Self-test cable": CABLE_OPTIONS,
             "Self-test rollover in s": loopback.ROLLOVER_DEFAULT_S,
         }
@@ -340,7 +362,6 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
             raise ValueError(msg)
 
         self.selftest_pwm_dio = int(parameter["Self-test PWM pin"].replace("FIO", ""))
-        self.selftest_scope = SCOPE_OPTIONS[parameter["Self-test scope"]]
         self.selftest_cable = parameter["Self-test cable"]
         self.selftest_rollover_s = float(parameter["Self-test rollover in s"])
         if self.selftest_rollover_s <= 0:
@@ -739,108 +760,98 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
                 f"flux ({m1:.0f} -> {m2:.0f} cps). Corrected rates are meaningful, "
                 "subject to the reported sigma_sys.")
 
-    def run_loopback_selftest(self):
-        """Jumper the T7's own PWM into the counter and validate the chain.
+    # -- hardware self-test actions --
 
-        Source and gate share the same 80 MHz crystal, so the expected count is
-        an exact integer and any shortfall is the acquisition chain losing edges
-        rather than noise. Writes a JSON sidecar next to the driver and returns a
-        one-line summary.
+    def _ljm(self):
+        """The LJM module the driver is actually using.
 
-        Offline maintenance only. It needs a DIO_EF clock, and that clock blocks
-        one of the counters -- which is why it refuses to run while a measurement
-        is configured, and why the PMT cable should be off the counter terminal.
-
-        Wire FIO0 (screw terminals) to the selected channel's counter pin on the
-        DB15 before running.
+        Reached through the base class at call time, not captured at import, so
+        the tests' fake injection (base.ljm = FakeLJM()) reaches selftest.py too.
         """
-        if self.handle is None:
-            msg = ("The self-test needs an open connection. Select the device in the "
-                   "sequencer and run once, or connect it, before invoking this action.")
-            raise RuntimeError(msg)
-        if self.stream is not None:
-            msg = ("A measurement is configured. The self-test needs a clock that "
-                   "blocks one of the counters, so it cannot run concurrently -- stop "
-                   "the sequencer first.")
-            raise RuntimeError(msg)
+        return Labjack_T_Series_BaseClass.ljm
 
-        spec = self.channel_spec
-        counter_dio = spec["counter_dio"]
+    def _t7_stream(self):
+        return t7_stream
 
-        # refuses if the *other* channel's counter is still enabled: the clock
-        # this test needs would kill it mid-measurement
-        other = [p for p in (16, 17) if p != counter_dio
-                 and self._counter_is_enabled(p)]
-        clock, notes = loopback.validate(self.selftest_pwm_dio, counter_dio,
-                                         use_stream=True,
-                                         other_counters_enabled=other)
-        for note in notes:
-            self._notify(f"{self.shortname} self-test: {note}")
+    def _loopback(self):
+        return loopback
 
-        expected_clock = spec.get("loopback_clock")
-        if expected_clock is not None and clock != expected_clock:
-            msg = (f"Channel {spec['name']} expects Clock{expected_clock} for the "
-                   f"self-test but the pin pair resolves to Clock{clock}.")
-            raise RuntimeError(msg)
+    def _main_module(self):
+        return sys.modules[__name__]
 
-        self._notify(
-            f"Loopback self-test: jumper FIO{self.selftest_pwm_dio} to "
-            f"DIO{counter_dio} (CIO{counter_dio - 16}), and disconnect the PMT from "
-            f"that terminal. Using Clock{clock}."
-        )
+    def _run_self_test(self, tier, runner_name, needs_pwm_pin):
+        """Shared body for the three self-test actions: refuse, run, report.
 
-        counter = t7_stream.StreamCounter(
-            ljm=Labjack_T_Series_BaseClass.ljm,
-            handle=self.handle,
-            counter_dio=counter_dio,
-            scan_rate_hz=self.scan_rate_hz,
-            gate_s=self.gate_s,
-            scans_per_read=max(1, int(round(self.gate_s * self.scan_rate_hz))),
-        )
+        Thin on purpose. Everything substantive lives in selftest.py, so that a
+        syntax error or a missing file there costs the user three buttons rather
+        than the whole driver.
+        """
         try:
-            # the PWM drives this pin, so it has to be an input here too
-            self._set_counter_pin_to_input(counter_dio)
-            counter.configure_counter()
-            counter.configure_stream()
-            counter.start()
+            if selftest is None:
+                self.message_box(
+                    f"{self.shortname}: the self-test module could not be loaded, so "
+                    f"this action is unavailable ({selftest_error}). The driver itself "
+                    f"is unaffected. Check that selftest.py is present next to main.py "
+                    f"in the driver folder.")
+                return
 
-            runner = loopback.LoopbackRunner(
-                ljm=Labjack_T_Series_BaseClass.ljm,
-                handle=self.handle,
-                counter=counter,
-                pwm_dio=self.selftest_pwm_dio,
-                clock=clock,
-            )
-            if (self.selftest_scope != loopback.SCOPE_QUICK
-                    and self.selftest_rollover_s < loopback.CORE_TIMER_WRAP_S):
-                self._notify(
-                    f"Rollover duration {self.selftest_rollover_s:.0f} s is below "
-                    f"CORE_TIMER's {loopback.CORE_TIMER_WRAP_S:.0f} s wrap, so the "
-                    "modular-difference path will not actually be exercised."
-                )
-            results = runner.run(scope=self.selftest_scope, gate_s=self.gate_s,
-                                 rollover_s=self.selftest_rollover_s)
-        finally:
-            counter.stop()
-            # the PWM and its clock must not be left driving a counter pin, and a
-            # clock left enabled would block the counter on the next measurement
-            try:
-                ljm = Labjack_T_Series_BaseClass.ljm
-                ljm.eWriteName(self.handle,
-                               "DIO%d_EF_ENABLE" % self.selftest_pwm_dio, 0)
-                for name, value in t7_stream.CLOCK_PREAMBLE:
-                    ljm.eWriteName(self.handle, name, value)
-            except Exception:  # noqa: BLE001 - teardown must not mask a real failure
-                pass
-            try:
-                counter.disable_counter(counter_dio)
-            except Exception:  # noqa: BLE001
-                pass
+            refusal = selftest._refuse_if_busy(self, needs_pwm_pin=needs_pwm_pin)
+            if refusal:
+                self.message_box(f"{self.shortname} {tier}: {refusal}.")
+                return
 
-        path = self._write_selftest_sidecar(results, counter, clock)
-        summary = self._summarise_selftest(results, path)
-        self._notify(summary)
-        return summary
+            report, path = getattr(selftest, runner_name)(self)
+
+            summary = (f"{self.shortname} {tier}: "
+                       f"{report.passed}/{report.checks} checks passed.")
+            if report.aborted:
+                summary += ("\n\nSTOPPED EARLY -- nothing below the failure point ran, "
+                            "and nothing was left configured.")
+            if report.failures:
+                shown = report.failures[:5]
+                summary += "\n\nFailed:\n" + "\n".join(f"  - {f}" for f in shown)
+                if len(report.failures) > len(shown):
+                    summary += f"\n  ... and {len(report.failures) - len(shown)} more."
+            if path:
+                summary += f"\n\nFull report:\n  {path}"
+            elif report.write_error:
+                summary += (f"\n\nThe report file could not be written "
+                            f"({report.write_error}); the checks above are all there is.")
+            self.message_box(summary)
+        except Exception as exc:  # noqa: BLE001 - an action must never raise
+            self.message_box(
+                f"{self.shortname} {tier}: the self-test stopped with an error ({exc}). "
+                f"The clocks and counters may be left enabled -- run one measurement "
+                f"point, which reruns the clock preamble unconditionally, before "
+                f"relying on the device.")
+
+    def run_self_test(self):
+        """Tier 1: no cabling change, and no output pin is touched. Seconds.
+
+        Checks the T7 against its own 40 MHz reference: firmware, the clock
+        preamble's read-back, counter enable, the achieved scan rate, CORE_TIMER
+        against the host clock, the 32-bit reconstruction, the two clocks'
+        agreement on the gate length, dropped samples, and the quiescent rate.
+        See docs/TESTING.md.
+        """
+        self._run_self_test("self-test tier 1", "run_tier1", needs_pwm_pin=False)
+
+    def run_self_test_loopback(self):
+        """Tier 2: needs a jumper from the self-test PWM pin to the counter pin. ~5 s.
+
+        Drives FIO0 as an output. Probes for the jumper first and stops without
+        changing anything if it is absent. docs/TESTING.md has the pin table.
+        """
+        self._run_self_test("self-test tier 2", "run_tier2", needs_pwm_pin=True)
+
+    def run_self_test_loopback_full(self):
+        """Tier 3: the same jumper, plus the rollover and the width ladders. ~9 min.
+
+        Crosses CORE_TIMER's 107.4 s wrap and measures min_period, min_high and
+        min_low, the last of which is the counter re-arm that enters tau. Says
+        whether the resulting band actually beats the a-priori one.
+        """
+        self._run_self_test("self-test tier 3", "run_tier3", needs_pwm_pin=True)
 
     def _set_counter_pin_to_input(self, counter_dio):
         """Force the counter pin to input before its EF is enabled.
@@ -906,66 +917,3 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
             return False
         return bool(state)
 
-    def _write_selftest_sidecar(self, results, counter, clock):
-        spec = self.channel_spec
-        measured = results.get("measured", {})
-        recommendations = {}
-        min_low = measured.get("min_low_ns")
-        if min_low:
-            width = spec.get("presented_width_s") or 30e-9
-            try:
-                recommendations = loopback.recommend_tau(min_low, width * 1e9)
-            except loopback.LoopbackError as exc:
-                recommendations = {"error": str(exc)}
-
-        sidecar = loopback.build_sidecar(
-            device={"serial": self.parameters.get("serial number"),
-                    "model": "T7", "firmware": None},
-            pins={"pwm_dio": self.selftest_pwm_dio,
-                  "counter_dio": spec["counter_dio"], "clock": clock},
-            cable=self.selftest_cable,
-            stream={"scan_rate_requested": self.scan_rate_hz,
-                    "scan_rate_actual": counter.scan_rate_actual,
-                    "scans_per_gate": counter.scans_per_gate,
-                    "gate_s": self.gate_s},
-            tests=results.get("tests", {}),
-            measured=measured,
-            recommendations=recommendations,
-            # passed in rather than generated inside, so the artifact is
-            # reproducible and the module stays testable
-            timestamp_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        )
-        filename = "loopback_selftest_%s.json" % spec["name"]
-        path = os.path.join(main_path, filename)
-        loopback.write_sidecar(path, sidecar)
-        return path
-
-    @staticmethod
-    def _summarise_selftest(results, path):
-        tests = results.get("tests", {})
-        verdict = "PASS" if results.get("pass") else "FAIL"
-        parts = [f"self-test {verdict} (scope: {results.get('scope')})"]
-
-        plumbing = tests.get("plumbing") or {}
-        if plumbing:
-            parts.append("plumbing %d/%.0f counts (%s)"
-                         % (plumbing.get("measured", 0), plumbing.get("expected", 0),
-                            plumbing.get("diagnosis", "?")))
-        scaling = tests.get("gate_scaling") or {}
-        if scaling:
-            parts.append("gate scaling worst error %.1f counts"
-                         % scaling.get("worst_abs_error_counts", float("nan")))
-        rollover = tests.get("rollover")
-        if rollover:
-            parts.append("rollover %d gates over %.0f s, %d wraps, %s"
-                         % (rollover.get("gates", 0), rollover.get("duration_s", 0),
-                            rollover.get("core_timer_wraps", 0),
-                            "clean" if rollover.get("pass") else "FAULTS"))
-        measured = results.get("measured") or {}
-        for key in ("min_period_ns", "min_high_ns", "min_low_ns"):
-            if key in measured:
-                value = measured[key]
-                parts.append("%s = %s" % (key, "none passed" if value is None
-                                          else "%.1f ns" % value))
-        parts.append("written to %s" % path)
-        return "; ".join(parts)

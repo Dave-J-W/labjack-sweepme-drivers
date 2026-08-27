@@ -79,8 +79,15 @@ def main():
           "560 ohm" in dev.description and "3.67 V" in dev.description, "not mentioned")
     check("and warns off 50 ohm", "50 ohm terminator" in dev.description)
     check("and about the paralyzable turnover", "turns over" in dev.description)
-    check("documents the self-test action",
-          "run_loopback_selftest" in dev.description)
+    # every action the driver declares must be documented, or the buttons are
+    # unexplained -- and the description is the only place the GUI shows them
+    check("documents every self-test tier",
+          all(name in dev.description for name in mod.Device.actions),
+          [n for n in mod.Device.actions if n not in dev.description])
+    check("and says tier 1 needs no cabling",
+          "no cabling change" in dev.description)
+    check("and that the loopback tiers drive an output pin",
+          "driven as an output" in dev.description)
     check("and that it is offline-only",
           "Offline maintenance only" in dev.description)
     check("and that its width numbers are upper bounds",
