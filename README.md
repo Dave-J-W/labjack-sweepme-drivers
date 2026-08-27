@@ -30,12 +30,15 @@ driver folder is ever a candidate, whatever it is called.
 
 ## The shared files
 
-These three are byte-identical across both drivers, and identical to upstream:
+These three are byte-identical across both drivers:
 
 - `Labjack_T_Series_BaseClass.py` — `LabjackBaseClass`: LJM session handling,
-  pin IO, AIN extended functions, and the high-speed counter setup
-- `ljm_constants_wrapped.py` — pin-name tables, EF descriptors, per-model maps
-- `libs/labjack/ljm/` — vendored LJM wrapper, `labjack-ljm==1.21.0`
+  pin IO, AIN extended functions, and the high-speed counter setup. **Identical
+  to upstream.**
+- `ljm_constants_wrapped.py` — pin-name tables, EF descriptors, per-model maps.
+  **One character diverges from upstream** — see below.
+- `libs/labjack/ljm/` — vendored LJM wrapper, `labjack-ljm==1.21.0`. **Identical
+  to upstream.**
 
 They are duplicated rather than shared on purpose: SweepMe! loads a driver
 folder as a self-contained unit, and each driver deliberately loads its base
@@ -46,6 +49,28 @@ That is exactly why they live in one repository. Duplication that nothing
 watches drifts silently; duplication in a single repo shows up in a diff. **If
 you change one of these three, change it in both drivers in the same commit**,
 or say plainly in the commit message why they now differ.
+
+### The one divergence from upstream
+
+`ALL_PIN_NAMES["T7"]` in `ljm_constants_wrapped.py` was missing a comma after
+`'AIN13'`. Python concatenates adjacent string literals, so the list contained
+`'AIN13CIO0'` and contained neither `'AIN13'` nor `'CIO0'`.
+
+`write_pin()` is the only caller that validates against this table, so the
+symptom was `write_pin("CIO0", …)` or `write_pin("AIN13", …)` refusing a
+perfectly valid pin on a T7. It was latent for both drivers here —
+`read_pin()`/`read_pins()` do not validate, `DIO_PINS` carries `CIO0 → 16`
+correctly so `set_digital_IO()` was unaffected, and neither driver writes `CIO0`
+by name — but it was wrong, and a silent adjacent-literal concatenation is
+exactly the kind of typo that stays wrong for years.
+
+Fixed identically in both drivers, with the reason recorded in the file at the
+point of change. Both `tests/test_driver_loads.py` now assert that every name in
+the table is well formed, has no duplicates, and resolves in `DIO_PINS` — which
+is what would have caught it. Reintroducing the missing comma fails four checks
+and names `AIN13CIO0` in the output.
+
+If a future upstream sync overwrites this, re-apply it; the tests will say so.
 
 ## Why a Logger and not a Switch
 

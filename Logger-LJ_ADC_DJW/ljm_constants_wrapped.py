@@ -45,6 +45,18 @@ CONNECTION_TYPES = {
 }
 
 # PIN NAMES
+#
+# DIVERGES FROM UPSTREAM (DJW), one character: the comma after 'AIN13' in the T7
+# list. Without it Python concatenates the adjacent string literals, so the list
+# contained 'AIN13CIO0' and contained neither 'AIN13' nor 'CIO0'. write_pin() is
+# the only caller that validates against this table, so the symptom was
+# write_pin("CIO0", ...) or write_pin("AIN13", ...) refusing a perfectly valid
+# pin on a T7. Latent in both drivers here -- read_pin()/read_pins() do not
+# validate, DIO_PINS carries CIO0 -> 16 correctly so set_digital_IO() is
+# unaffected, and neither driver writes CIO0 by name -- but it is wrong, and a
+# silent adjacent-literal concatenation is exactly the kind of typo that stays
+# wrong for years. Both drivers are fixed identically; the tests now assert every
+# name in this table is well formed, which is what would have caught it.
 ALL_PIN_NAMES = {
     "T4": [
         "AIN0", "AIN1", 'CIO0', 'CIO1', 'CIO2', 'CIO3', 'EIO0', 'EIO1', 'EIO2', 'EIO3', 'EIO4',
@@ -52,7 +64,7 @@ ALL_PIN_NAMES = {
     ] + [f"DIO{i}" for i in range(4, 20)],
     "T7": [
         'AIN0', 'AIN1', 'AIN2', 'AIN3', 'AIN4', 'AIN5', 'AIN6', 'AIN7', 'AIN8', 'AIN9', 'AIN10',
-        'AIN11', 'AIN12', 'AIN13'
+        'AIN11', 'AIN12', 'AIN13',
         'CIO0', 'CIO1', 'CIO2', 'CIO3', 'EIO0', 'EIO1', 'EIO2', 'EIO3', 'EIO4', 'EIO5', 'EIO6',
         'EIO7', 'FIO0', 'FIO1', 'FIO2', 'FIO3', 'FIO4', 'FIO5', 'FIO6', "FIO7", "DAC0", "DAC1",
         "MIO0", "MIO1", "MIO2", "10uA", "200uA"

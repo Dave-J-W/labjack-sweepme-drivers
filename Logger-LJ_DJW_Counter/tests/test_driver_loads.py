@@ -16,6 +16,7 @@ PyPI, 1.5.8.4 the newest published at all:
     /tmp/v/bin/python tests/test_driver_loads.py
 """
 import os
+import re
 import sys
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -198,6 +199,45 @@ def main():
           hasattr(base.LabjackBaseClass, "read_counter_pins"))
     check("Device no longer has configure_counter",
           not hasattr(mod.Device, "configure_counter"))
+
+
+    print("\n[%s] the shared pin tables are well formed" % '8')
+    # This section exists because of a one-character bug that lived here for a
+    # while: a missing comma after 'AIN13' in ALL_PIN_NAMES["T7"] made Python
+    # concatenate the adjacent literals into 'AIN13CIO0', so the table contained
+    # neither 'AIN13' nor 'CIO0' and write_pin() refused both on a T7.
+    #
+    # Adjacent-literal concatenation is silent, survives review, and produces a
+    # name that looks almost right in a traceback. The general check is cheap, so
+    # it guards every name in the table rather than just the one that broke.
+    consts = sys.modules[DRIVER_NAME + ".BaseClass"].ljm_constants
+    name_re = re.compile(r"^(AIN|DIO|FIO|EIO|CIO|MIO|DAC)\d+$|^(10uA|200uA)$")
+
+    for model, names in sorted(consts.ALL_PIN_NAMES.items()):
+        malformed = [n for n in names if not name_re.match(n)]
+        check("%s pin names are all well formed" % model, not malformed, malformed)
+        check("%s has no duplicates" % model,
+              len(names) == len(set(names)),
+              [n for n in set(names) if names.count(n) > 1])
+
+    t7 = consts.ALL_PIN_NAMES["T7"]
+    # the two the concatenation actually swallowed
+    check("AIN13 survived the literal list", "AIN13" in t7)
+    check("CIO0 survived the literal list", "CIO0" in t7)
+    check("and no name looks like two joined together",
+          not [n for n in t7 if len(n) > 6 and name_re.match(n) is None],
+          [n for n in t7 if len(n) > 6 and name_re.match(n) is None])
+
+    # every CIO/FIO/EIO alias in ALL_PIN_NAMES should also be resolvable to a
+    # number, because write_pin validates against one table and the rest of the
+    # base class indexes the other
+    for model in sorted(consts.ALL_PIN_NAMES):
+        dio_map = consts.DIO_PINS[model]
+        aliased = [n for n in consts.ALL_PIN_NAMES[model]
+                   if n.startswith(("FIO", "EIO", "CIO", "MIO", "DIO"))]
+        missing = [n for n in aliased if n not in dio_map]
+        check("%s: every digital name in ALL_PIN_NAMES is in DIO_PINS too" % model,
+              not missing, missing)
 
     print("\n" + ("%d FAILED" % len(failures) if failures else "all checks passed"))
     return 1 if failures else 0

@@ -43,9 +43,12 @@ section says what replaced each.
 ## Divergence from upstream
 
 `Labjack_T_Series_BaseClass.py`, `ljm_constants_wrapped.py` and `libs/` are
-byte-identical to upstream, and to the sibling
-[`Logger-LJ_ADC_DJW`](../Logger-LJ_ADC_DJW/) driver. **Change them in both or
-say why not** — see the [root README](../README.md#the-shared-files).
+byte-identical to the sibling [`Logger-LJ_ADC_DJW`](../Logger-LJ_ADC_DJW/)
+driver. The base class and `libs/` are also identical to upstream;
+`ljm_constants_wrapped.py` carries [one deliberate one-character
+divergence](../README.md#the-one-divergence-from-upstream). **Change any of them
+in both drivers or say why not** — see the
+[root README](../README.md#the-shared-files).
 
 `main.py` has been rewritten around the stream path and no longer resembles
 upstream's. What remains of the original shape:

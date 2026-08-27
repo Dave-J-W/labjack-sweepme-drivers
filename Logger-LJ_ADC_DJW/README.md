@@ -111,8 +111,10 @@ instance rather than two.
 
 ## Divergence from upstream
 
-`Labjack_T_Series_BaseClass.py` and `ljm_constants_wrapped.py` are byte-identical
-to the upstream `Logger-Labjack_T-Series-ADC` driver. All local change is in
+`Labjack_T_Series_BaseClass.py` is byte-identical to the upstream
+`Logger-Labjack_T-Series-ADC` driver, and `ljm_constants_wrapped.py` is
+byte-identical apart from [one deliberate one-character
+fix](../README.md#the-one-divergence-from-upstream). All local change is in
 `main.py`:
 
 - `# Type: Logger` in place of upstream's `# Type: Switch`, and the same
