@@ -538,6 +538,64 @@ def main():
     check("but the reason is kept", report.write_error, report.write_error)
     check("and the checks still ran", report.checks > 0, report.checks)
 
+    print("\n[12] end-of-run tests: ticked in the GUI, run in deinitialize()")
+    labels = [entry[0] for entry in mod.Device.END_OF_RUN_TESTS]
+    gui = mod.Device().set_GUIparameter()
+    check("all three tiers are GUI checkboxes, unticked by default",
+          len(labels) == 3 and all(gui.get(label) is False for label in labels), labels)
+
+    def after_a_run(fake, **ticked):
+        """A device as unconfigure() leaves it: handle open, stream torn down."""
+        dev = instrument(make_device(mod, base, fake, **ticked), tmpdir)
+        dev.is_run_stopped = lambda: False
+        check("  (precondition: no stream is left configured)", dev.stream is None)
+        return dev
+
+    fake = FakePWMDevice()
+    dev = after_a_run(fake)
+    dev.deinitialize()
+    check("nothing ticked: deinitialize() writes and shows nothing",
+          fake.writes == [] and dev.boxes == [], (fake.writes[:3], dev.boxes))
+
+    fake = FakePWMDevice()
+    dev = after_a_run(fake, **{labels[0]: True})
+    dev.deinitialize()
+    check("tier 1 runs in deinitialize() and reports a pass count",
+          len(dev.boxes) == 1 and "self-test tier 1" in dev.boxes[0]
+          and "checks passed" in dev.boxes[0] and "Failed:" not in dev.boxes[0],
+          dev.boxes)
+
+    dev = after_a_run(FakePWMDevice(), **{labels[2]: True, labels[0]: True,
+                                          labels[1]: True})
+    dev.deinitialize()
+    tiers = [b.split(":")[0] for b in dev.boxes if "checks passed" in b]
+    check("all ticked: they run in tier order",
+          tiers == ["LJ Counter self-test tier 1", "LJ Counter self-test tier 2",
+                    "LJ Counter self-test tier 3"], tiers)
+
+    dev = after_a_run(FakePWMDevice(min_high_ns=1e9), **{labels[1]: True})
+    try:
+        dev.deinitialize()
+        raised = ""
+    except Exception as exc:  # noqa: BLE001
+        raised = repr(exc)
+    check("a failing end-of-run tier does not raise", raised == "", raised)
+    check("  and its failure is in the summary",
+          dev.boxes and "Failed:" in dev.boxes[-1], dev.boxes[-1:])
+
+    fake = FakePWMDevice()
+    dev = after_a_run(fake, **{labels[0]: True, labels[1]: True})
+    dev.is_run_stopped = lambda: True
+    dev.deinitialize()
+    check("a stopped run skips the end-of-run tests",
+          dev.boxes == [] and fake.writes == [], (fake.writes[:3], dev.boxes))
+
+    dev = after_a_run(FakePWMDevice(), **{labels[0]: True})
+    dev.stream = object()      # deinitialize() before unconfigure(): must not happen
+    dev.deinitialize()
+    check("the busy refusal still applies to an end-of-run tier",
+          dev.boxes and "stop the sequencer" in dev.boxes[0], dev.boxes)
+
     # tidy up the artifacts this test wrote
     for p in (spath, bpath):
         if os.path.exists(p):

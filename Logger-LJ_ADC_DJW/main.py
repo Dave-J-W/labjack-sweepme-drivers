@@ -98,7 +98,20 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
     # nothing and drives nothing, tier 2 drives DAC0 and needs a jumper to AIN0.
     # Clicking the tier is the consent -- an action takes no arguments, so there
     # is no other way to obtain it.
+    #
+    # The same two tiers are also GUI checkboxes, run in deinitialize() at the
+    # end of a run (END_OF_RUN_TESTS). That is the primary route: on SweepMe!
+    # 1.5.7.9 an action clicked outside a run had no open port in the SR400
+    # driver, and the buttons are kept for versions that do hand one over.
     actions = ["run_self_test", "run_self_test_loopback"]
+
+    # The end-of-run self-tests, in the order they run: (GUI label, tier name,
+    # selftest runner, drives a DAC). Tier 1 first: it needs no cabling and
+    # drives nothing.
+    END_OF_RUN_TESTS = (
+        ("Self-test tier 1 (no cabling)", "self-test tier 1", "run_tier1", False),
+        ("Self-test tier 2 (DAC0 to AIN0 jumper)", "self-test tier 2", "run_tier2", True),
+    )
 
     def __init__(self):
         super().__init__()
@@ -122,7 +135,10 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
             "Analog": None, #heading
             "Analog read pins": "AIN1, AIN2",
             "Extended AIN mode": list(Labjack_T_Series_BaseClass.ljm_constants.ADC_EF_FUNCTIONS.keys()),
-            "EF config string": ""
+            "EF config string": "",
+            " ": None,  # space
+            "End-of-run self-tests - run once after the last point": None,  # heading
+            **{label: False for label, _, _, _ in self.END_OF_RUN_TESTS},
         }
 
         # "Prevent overwrite of Output by read/analogue"
@@ -157,6 +173,10 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
             self.analog_in = []
 
         # EF mode
+        self.end_of_run_tests = [
+            entry for entry in self.END_OF_RUN_TESTS if bool(parameter.get(entry[0], False))
+        ]
+
         self.ef_mode: str = parameter["Extended AIN mode"]
         self.adc_ef_mode = Labjack_T_Series_BaseClass.ljm_constants.ADC_EF_FUNCTIONS[self.ef_mode]
 
@@ -278,7 +298,35 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         """
         return list(self.results)
 
+    def deinitialize(self):
+        """Run the end-of-run self-tests ticked in the GUI, on the run's open handle."""
+        self._run_end_of_run_tests()
+
     # -- hardware self-test actions --
+
+    def _run_end_of_run_tests(self):
+        """Run the tiers ticked in the GUI, after the run's last point, on its handle.
+
+        This is the durable route to the self-tests, adopted from the SR400
+        driver. There, on SweepMe! 1.5.7.9 (measured 2026-11-10), an action
+        clicked outside a run ran on a driver instance with no open port, so it
+        could not reach the instrument. These actions would meet the same thing
+        as a refusal for "no open connection" -- inferred, not yet seen on this
+        driver. At the end of a run connect() has opened the handle and set
+        dev_type, which is what _refuse_if_busy() needs.
+
+        Ticking a tier is the consent to it, as clicking its action was. A
+        stopped run skips them: stop means stop. Both tiers save and restore
+        every AIN setting they touch, so the run's own configuration is what the
+        device is left with.
+        """
+        selected = getattr(self, "end_of_run_tests", [])
+        if not selected or self.is_run_stopped():
+            return
+        for _label, tier, runner_name, needs_dac in selected:
+            if self.is_run_stopped():
+                return
+            self._run_self_test(tier, runner_name, needs_dac)
 
     def _ljm(self):
         """The LJM module the driver is actually using.
@@ -289,7 +337,7 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         return Labjack_T_Series_BaseClass.ljm
 
     def _run_self_test(self, tier, runner_name, needs_dac):
-        """Shared body for both self-test actions: refuse, run, report.
+        """Shared body for the self-test actions and end-of-run tests: refuse, run, report.
 
         Thin on purpose. Everything substantive lives in selftest.py, so that a
         syntax error or a missing file there costs the user two buttons rather

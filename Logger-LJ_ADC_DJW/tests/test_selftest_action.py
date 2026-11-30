@@ -475,6 +475,69 @@ def main():
     check("but the reason is kept", report.write_error, report.write_error)
     check("and the checks still ran", report.checks > 0, report.checks)
 
+    print("\n[9] end-of-run tests: ticked in the GUI, run in deinitialize()")
+    labels = [entry[0] for entry in mod.Device.END_OF_RUN_TESTS]
+    gui = mod.Device().set_GUIparameter()
+    check("both tiers are GUI checkboxes, unticked by default",
+          len(labels) == 2 and all(gui.get(label) is False for label in labels), labels)
+
+    def after_a_run(fake, **ticked):
+        """A device that has measured one point, as SweepMe! leaves it for deinitialize()."""
+        dev = instrument(make_device(mod, base, fake, **ticked), tmpdir)
+        dev.is_run_stopped = lambda: False
+        dev.configure()
+        dev.measure()
+        dev.call()
+        return dev
+
+    fake = FakeADC()
+    dev = after_a_run(fake)
+    writes_before = len(fake.writes)
+    dev.deinitialize()
+    check("nothing ticked: deinitialize() writes and shows nothing",
+          len(fake.writes) == writes_before and dev.boxes == [], dev.boxes)
+
+    fake = FakeADC(loopback={})
+    dev = after_a_run(fake, **{labels[0]: True})
+    check("a ticked tier does not run during the measurement", dev.boxes == [], dev.boxes)
+    dev.deinitialize()
+    check("tier 1 runs in deinitialize() and reports a pass count",
+          len(dev.boxes) == 1 and "self-test tier 1" in dev.boxes[0]
+          and "checks passed" in dev.boxes[0], dev.boxes)
+    check("and passes on a healthy T7", "Failed:" not in (dev.boxes or [""])[0],
+          (dev.boxes or [""])[0][:300])
+    check("tier 1 alone still drives no DAC",
+          not any(n in ("DAC0", "DAC1") for n, _ in fake.writes))
+
+    dev = after_a_run(FakeADC(), **{labels[1]: True, labels[0]: True})
+    dev.deinitialize()
+    check("both ticked: tier 1 reports before tier 2",
+          len(dev.boxes) == 2 and "tier 1" in dev.boxes[0] and "tier 2" in dev.boxes[1],
+          [b[:40] for b in dev.boxes])
+
+    dev = after_a_run(FakeADC(loopback={}), **{labels[1]: True})
+    try:
+        dev.deinitialize()
+        raised = ""
+    except Exception as exc:  # noqa: BLE001
+        raised = repr(exc)
+    check("a failing end-of-run tier does not raise", raised == "", raised)
+    check("  and its failure is in the summary",
+          dev.boxes and "STOPPED EARLY" in dev.boxes[-1], dev.boxes[-1:])
+
+    fake = FakeADC()
+    dev = after_a_run(fake, **{labels[0]: True, labels[1]: True})
+    writes_before = len(fake.writes)
+    dev.is_run_stopped = lambda: True
+    dev.deinitialize()
+    check("a stopped run skips the end-of-run tests",
+          dev.boxes == [] and len(fake.writes) == writes_before, dev.boxes)
+
+    dev = after_a_run(FakeADC(), **{labels[1]: True, "Analog read pins": "AIN1, DAC0"})
+    dev.deinitialize()
+    check("the busy refusal still applies to an end-of-run tier",
+          dev.boxes and "remove them from the read list" in dev.boxes[0], dev.boxes)
+
     shutil.rmtree(tmpdir, ignore_errors=True)
 
     print("\n" + ("%d FAILED" % len(failures) if failures else "all checks passed"))

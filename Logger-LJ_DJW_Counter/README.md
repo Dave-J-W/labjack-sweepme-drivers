@@ -518,6 +518,40 @@ only way to obtain consent — and tiers 2 and 3 drive an output pin and want th
 PMT off the counter terminal, which should not happen because a dropdown was
 left on last week's setting. `Self-test scope` is therefore retired.
 
+#### Running them: the end-of-run self-tests
+
+The primary route to the tiers is now three checkboxes under **End-of-run
+self-tests** at the bottom of the Logger module, all unticked by default:
+
+| Checkbox | Runs | Cabling |
+|---|---|---|
+| `Self-test tier 1 (no cabling)` | tier 1 | none |
+| `Self-test tier 2 (PWM pin to counter pin jumper)` | tier 2 | the jumper, PMT off the terminal |
+| `Self-test tier 3 (same jumper, ~9 min)` | tier 3 | the same |
+
+Make the cabling, tick the tier, and start a short sequence (one point is
+enough). The run measures as usual; then each ticked tier runs once, in tier
+order, in `deinitialize()`. By then `connect()` has opened the handle and
+`unconfigure()` has stopped the stream and disabled the counter, which is the
+state the tiers want. Each ends with its usual pass-count message and report.
+
+- **Stop** skips them. A tier already running is not interrupted — tier 3 takes
+  its full ~9 minutes.
+- **Untick it afterwards.** The checkboxes are saved with the sequence, so a tier
+  left ticked runs again at the end of the next run — including tier 2 driving
+  the PWM pin. This is the trade the "clicking is the consent" rule above
+  avoided, and it is accepted because the action route may not reach the device.
+- A refusal (for example the PWM pin equal to the counter pin) is the same
+  message box as for the action, and nothing raises.
+
+**Why not the action buttons?** This was adopted from the SR400 driver. There,
+on SweepMe! 1.5.7.9 (measured 2026-11-10), an action clicked outside a run ran
+on a driver instance with neither a port name nor an open port, so it could not
+reach the instrument. The same is expected here as an `open connection`
+refusal — inferred, not yet observed on this driver. An end-of-run test runs on
+the run's own instance and handle, so it works on any version. The three action
+buttons are kept for versions that do hand an action the run's port.
+
 #### Tier 1 is the one worth having by default
 
 It needs no cabling and **never touches an output pin**, deliberately: FIO0 may

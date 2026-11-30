@@ -63,6 +63,14 @@ html_driver_descript = f"""
     the consent.</b> Tier 2 drives DAC0, which should not happen because a
     setting was left somewhere.</p>
 
+    <p><b>To run a tier, tick it under <i>End-of-run self-tests</i></b>, make its
+    cabling, and start a short sequence - one point is enough. Each ticked tier runs
+    once after the run's last point, on the run's own connection, and ends with its
+    pass-count message. Stop skips them. <b>Untick tier 2 afterwards</b>: the
+    checkboxes are saved with the sequence, and tier 2 drives DAC0. On SweepMe!
+    1.5.7.9 an action button clicked outside a run may have no open connection and
+    refuse; the buttons are kept for versions where it does.</p>
+
     <p>Action: <b>run_self_test</b> - tier 1, seconds, <b>no cabling, drives
     nothing</b></p>
     <p>Run this first. It touches no DAC and changes no pin direction, so it is

@@ -216,6 +216,32 @@ device, so a measurement following an unrestored self-test would silently inheri
 whatever was left behind. Both DACs go back to the values they held on entry, not
 to zero — zero is not a safe default if something was being driven deliberately.
 
+### Running them: the end-of-run self-tests
+
+The primary route to the tiers is two checkboxes under **End-of-run self-tests**
+at the bottom of the Logger module, both unticked by default:
+`Self-test tier 1 (no cabling)` and `Self-test tier 2 (DAC0 to AIN0 jumper)`.
+
+Make the cabling, tick the tier, and start a short sequence (one point is
+enough). The run measures as usual; then each ticked tier runs once, tier 1
+first, in `deinitialize()`, on the run's own open handle. Each ends with its
+usual pass-count message and report, and restores the AIN settings the run
+configured.
+
+- **Stop** skips them.
+- **Untick tier 2 afterwards.** The checkboxes are saved with the sequence, so a
+  tier left ticked runs again at the end of the next run, and tier 2 drives
+  DAC0.
+- The busy refusals still apply: tier 2 refuses if DAC0 or DAC1 is in
+  `Analog read pins`.
+
+**Why not the action buttons?** This was adopted from the SR400 driver. There,
+on SweepMe! 1.5.7.9 (measured 2026-11-10), an action clicked outside a run ran
+on a driver instance with neither a port name nor an open port, so it could not
+reach the instrument. The same is expected here as an `open connection`
+refusal — inferred, not yet observed on this driver. The two action buttons are
+kept for versions that do hand an action the run's port.
+
 ### Tier 1 works because the T7 has internal references
 
 It drives nothing and changes no pin direction, so it is safe on a rig you have

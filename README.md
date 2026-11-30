@@ -133,8 +133,12 @@ They do **not** cover anything that talks to a device — `connect()`,
 need the native library and real hardware. Passing means the drivers load and
 compute correctly against known inputs, not that they measure correctly.
 
-**Both drivers now carry tiered hardware self-tests for that half**, exposed as
-SweepMe! actions and split by what has to be cabled. The first tier of each needs
+**Both drivers now carry tiered hardware self-tests for that half**, split by
+what has to be cabled. Each tier is a GUI checkbox under *End-of-run
+self-tests*. A ticked tier runs once after a run's last point, on the run's own
+connection. This follows the SR400 driver, where action buttons clicked outside
+a run had no open port on SweepMe! 1.5.7.9. The tiers are also still exposed as
+SweepMe! actions. The first tier of each needs
 no cabling and drives nothing, and both still manage real known-answer tests,
 because a T7 carries its own references: `CORE_TIMER` is a 40 MHz ramp in the
 counter driver's scan list, and `AIN15`/`AIN14` are an internal ground and a die

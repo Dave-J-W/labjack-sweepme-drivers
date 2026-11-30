@@ -198,6 +198,11 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
     # All of them are offline maintenance: tiers 2 and 3 need a DIO_EF clock,
     # which blocks one of the counters, and they refuse while a measurement is
     # configured.
+    #
+    # The same three tiers are also GUI checkboxes, run in deinitialize() at the
+    # end of a run (END_OF_RUN_TESTS). That is the primary route: on SweepMe!
+    # 1.5.7.9 an action clicked outside a run had no open port in the SR400
+    # driver, and the buttons are kept for versions that do hand one over.
     actions = [
         "run_self_test",
         "run_self_test_loopback",
@@ -267,6 +272,9 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
             "Self-test PWM pin": PWM_PIN_OPTIONS,
             "Self-test cable": CABLE_OPTIONS,
             "Self-test rollover in s": loopback.ROLLOVER_DEFAULT_S,
+            "    ": None,
+            "End-of-run self-tests - run once after the last point": None,
+            **{label: False for label, _, _, _ in self.END_OF_RUN_TESTS},
         }
         return GUIparameter
 
@@ -367,6 +375,9 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
         if self.selftest_rollover_s <= 0:
             msg = "Self-test rollover duration must be positive"
             raise ValueError(msg)
+        self.end_of_run_tests = [
+            entry for entry in self.END_OF_RUN_TESTS if bool(parameter.get(entry[0], False))
+        ]
 
         # The spread across averaged gates is a free check on tau and the wiring,
         # so the two Fano columns appear only when there is a spread to measure.
@@ -556,6 +567,10 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
                 except Exception:  # noqa: BLE001 - teardown must not mask the real error
                     pass
                 self.stream = None
+
+    def deinitialize(self):
+        """Run the end-of-run self-tests ticked in the GUI, on the run's open handle."""
+        self._run_end_of_run_tests()
 
     def _measure_one_gate(self):
         """One gate, with the boundary reset first so it lies inside this dwell.
@@ -779,8 +794,44 @@ class Device(Labjack_T_Series_BaseClass.LabjackBaseClass):
     def _main_module(self):
         return sys.modules[__name__]
 
+    # The end-of-run self-tests, in the order they run: (GUI label, tier name,
+    # selftest runner, needs the PWM pin). Tier 1 first: it needs no cabling, and
+    # if the T7's own timebase is wrong nothing after it can be trusted.
+    END_OF_RUN_TESTS = (
+        ("Self-test tier 1 (no cabling)", "self-test tier 1", "run_tier1", False),
+        ("Self-test tier 2 (PWM pin to counter pin jumper)", "self-test tier 2",
+         "run_tier2", True),
+        ("Self-test tier 3 (same jumper, ~9 min)", "self-test tier 3",
+         "run_tier3", True),
+    )
+
+    def _run_end_of_run_tests(self):
+        """Run the tiers ticked in the GUI, after the run's last point, on its handle.
+
+        This is the durable route to the self-tests, adopted from the SR400
+        driver. There, on SweepMe! 1.5.7.9 (measured 2026-11-10), an action
+        clicked outside a run ran on a driver instance with no open port, so it
+        could not reach the instrument. These actions would meet the same thing
+        as a refusal for "no open connection" -- inferred, not yet seen on this
+        driver. At the end of a run connect() has opened the handle and
+        unconfigure() has stopped the stream and disabled the counter, which is
+        exactly the state _refuse_if_busy() wants.
+
+        Ticking a tier is the consent to it, as clicking its action was. A
+        stopped run skips them: stop means stop. Each tier needs its own cabling,
+        so a run that uses one is in practice a short sequence set up for that
+        tier, not a data run with a test attached.
+        """
+        selected = getattr(self, "end_of_run_tests", [])
+        if not selected or self.is_run_stopped():
+            return
+        for _label, tier, runner_name, needs_pwm_pin in selected:
+            if self.is_run_stopped():
+                return
+            self._run_self_test(tier, runner_name, needs_pwm_pin)
+
     def _run_self_test(self, tier, runner_name, needs_pwm_pin):
-        """Shared body for the three self-test actions: refuse, run, report.
+        """Shared body for the self-test actions and end-of-run tests: refuse, run, report.
 
         Thin on purpose. Everything substantive lives in selftest.py, so that a
         syntax error or a missing file there costs the user three buttons rather

@@ -170,7 +170,9 @@ def _refuse_if_busy(device, needs_pwm_pin=False):
     """
     if getattr(device, "handle", None) is None:
         return ("there is no open connection. Select the device in the sequencer and "
-                "run one point first, then click again")
+                "run one point first, then click again. If this keeps happening, this "
+                "SweepMe! version does not give actions the run's connection: tick the "
+                "tier under 'End-of-run self-tests' and start a one-point run instead")
 
     if getattr(device, "channel_spec", None) is None:
         return ("no channel is resolved yet, so there is nothing to test. Run one "

@@ -269,17 +269,26 @@ PWM Out on a T7; anything else raises.
    amplitude-dependent and no dead-time model describes it. 560 Ω puts 3.67 V at
    the pin.
 
-## Step 3 — get an open connection without a configured stream
+## Step 3 — run a tier at the end of a short run
 
-There is a chicken-and-egg here. Every tier needs a device handle, but refuses to
-run while a measurement is configured — tiers 2 and 3 need a DIO_EF clock, and
-that clock blocks one of the counters. So:
+Every tier needs a device handle, but refuses to run while a measurement is
+configured — tiers 2 and 3 need a DIO_EF clock, and that clock blocks one of the
+counters. The end-of-run self-tests give exactly that state:
 
-1. Select the device in the sequencer.
-2. **Run one sweep point, then stop.** `unconfigure()` tears the stream down and
-   leaves `self.stream = None`, while the handle stays open — exactly the state
-   the actions want.
-3. Click the tier you want.
+1. Select the device in the sequencer, with a one-point sequence.
+2. Under **End-of-run self-tests**, tick the tier you want (and only that one,
+   unless the cabling suits several).
+3. **Start the run.** It measures one point. `unconfigure()` then tears the
+   stream down while the handle stays open, and `deinitialize()` runs the ticked
+   tier on that handle.
+4. **Untick the tier** before the next real run — the checkbox is saved with the
+   sequence.
+
+The `run_self_test*` action buttons still exist. On SweepMe! 1.5.7.9 an action
+clicked outside a run is expected to have no open connection and to refuse with
+`open connection` — this is what the SR400 driver measured on 2026-11-10, and has
+not yet been checked on this driver. **Worth recording at the bench:** click
+`run_self_test` once after a run, and note whether it refuses or runs.
 
 Refusals arrive as a message box, never as an exception, and each names what to
 do:

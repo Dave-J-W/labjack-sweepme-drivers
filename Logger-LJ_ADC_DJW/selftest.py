@@ -204,7 +204,9 @@ def _refuse_if_busy(device, needs_dac=False):
     """Return a reason to refuse, or '' when it is safe to proceed."""
     if getattr(device, "handle", None) is None:
         return ("there is no open connection. Select the device in the sequencer and "
-                "run one point first, then click again")
+                "run one point first, then click again. If this keeps happening, this "
+                "SweepMe! version does not give actions the run's connection: tick the "
+                "tier under 'End-of-run self-tests' and start a one-point run instead")
 
     if not getattr(device, "dev_type", None):
         return ("the device model is not known yet, so the internal channels cannot "

@@ -155,6 +155,14 @@ html_driver_descript = f"""
     terminal, which should not happen because a dropdown was left on last week's
     setting.</p>
 
+    <p><b>To run a tier, tick it under <i>End-of-run self-tests</i></b>, make its
+    cabling, and start a short sequence - one point is enough. Each ticked tier runs
+    once after the run's last point, on the run's own connection, and ends with its
+    pass-count message. Stop skips them. <b>Untick it afterwards</b>: the checkboxes
+    are saved with the sequence, and tiers 2 and 3 drive the PWM pin. On SweepMe!
+    1.5.7.9 an action button clicked outside a run may have no open connection and
+    refuse; the buttons below are kept for versions where it does.</p>
+
     <p>Action: <b>run_self_test</b> - tier 1, seconds, <b>no cabling change</b></p>
     <p>The one to run first, and the only one that is safe to run on a rig you have not
     re-cabled: it <b>never touches an output pin</b>, because FIO0 may be driving
