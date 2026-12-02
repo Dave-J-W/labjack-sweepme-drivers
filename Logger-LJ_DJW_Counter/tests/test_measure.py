@@ -70,7 +70,8 @@ class FakeLJM:
         for _ in range(self.scans_per_read):
             c = (self.scan * self.counts_per_scan) % (2 ** 32)
             t = (self.scan * self.ticks_per_scan) % (2 ** 32)
-            data += [c % 65536, c // 65536, t % 65536, t // 65536]
+            # leading 0 is the CIO_STATE guard channel; see t7_stream.GUARD_CHANNEL
+            data += [0, c % 65536, c // 65536, t % 65536, t // 65536]
             self.scan += 1
         return (data, 0, 0)
 

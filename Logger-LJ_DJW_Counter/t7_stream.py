@@ -58,6 +58,25 @@ CLOCK_PREAMBLE = (
 # LJM substitutes this for a sample it could not deliver.
 LJM_DUMMY_VALUE = -9999.0
 
+# The first channel in the scan list is a guard, not data, and it is not
+# optional. When the device scan buffer runs out of space the firmware marks the
+# gap with 0xFFFF and LJM looks *at the first channel only* to find where the
+# gap is. LabJack lists the registers that can never return 0xFFFF -- the
+# analogue inputs and the ..._STATE registers -- and the registers that can:
+# DIO#_EF_READ_A, CORE_TIMER and STREAM_DATA_CAPTURE_16 are all on the latter
+# list, which is to say every channel this driver actually wants. A free-running
+# 32-bit counter's low half passes through 0xFFFF once every 65536 counts, so
+# leading with it is the pathological case rather than a corner one: LJM refuses
+# the stream outright (error 1320, LJME_DIGITAL_AUTO_RECOVERY_ERROR_DETECTED),
+# and the library config that suppresses the refusal does not remove the
+# hazard -- it only stops LJM telling us that it may have inserted the dummy
+# scans in the wrong place. Wrong-place dummy scans would move a gate boundary
+# silently, which is the one failure this driver is built not to have.
+#
+# CIO_STATE costs one 16-bit sample per scan, never returns 0xFFFF, and is
+# discarded on arrival. See https://support.labjack.com/docs/ljm-stream-configs
+GUARD_CHANNEL = "CIO_STATE"
+
 
 class StreamError(Exception):
     """Raised when the stream cannot be trusted, rather than returning bad data."""
@@ -319,12 +338,18 @@ def plan_gates(counting_time_s, scan_rate_hz, max_gate_s=MAX_GATE_S,
 # --- the part that talks to a device ----------------------------------------
 
 def counter_scan_list(counter_dio=DEFAULT_COUNTER_DIO):
-    """Scan list for counter + CORE_TIMER, both 32-bit.
+    """Scan list: the 0xFFFF guard, then counter + CORE_TIMER, both 32-bit.
 
-    STREAM_DATA_CAPTURE_16 must directly follow each 32-bit register, which is
-    what makes the order load-bearing rather than cosmetic.
+    Two separate ordering constraints, both load-bearing rather than cosmetic:
+
+      * GUARD_CHANNEL must come first, because LJM reads the first channel to
+        locate an auto-recovery gap and every register below it can return
+        0xFFFF. See the comment on GUARD_CHANNEL.
+      * STREAM_DATA_CAPTURE_16 must directly follow each 32-bit register, which
+        is how the device hands over the high half of the one it just latched.
     """
     return [
+        GUARD_CHANNEL,
         "DIO%d_EF_READ_A" % counter_dio,
         "STREAM_DATA_CAPTURE_16",
         "CORE_TIMER",
@@ -339,7 +364,9 @@ class StreamCounter:
     the caller owns opening and closing the device.
     """
 
-    N_CHANNELS = 4
+    # guard, counter LSW, counter MSW, timer LSW, timer MSW -- see
+    # counter_scan_list(). Channel 0 is the guard and is discarded.
+    N_CHANNELS = 5
 
     def __init__(self, ljm, handle, counter_dio=DEFAULT_COUNTER_DIO,
                  scan_rate_hz=1000.0, gate_s=0.1, scans_per_read=None):
@@ -523,8 +550,10 @@ class StreamCounter:
         n_dummy = count_dummy_samples(data)
         channels = deinterleave(data, self.N_CHANNELS)
 
-        counter = [reconstruct_u32(lo, hi) for lo, hi in zip(channels[0], channels[1])]
-        timer = [reconstruct_u32(lo, hi) for lo, hi in zip(channels[2], channels[3])]
+        # channels[0] is the guard channel; it exists so LJM can find an
+        # auto-recovery gap and carries nothing we want.
+        counter = [reconstruct_u32(lo, hi) for lo, hi in zip(channels[1], channels[2])]
+        timer = [reconstruct_u32(lo, hi) for lo, hi in zip(channels[3], channels[4])]
 
         self._carry_counter.extend(counter)
         self._carry_timer.extend(timer)

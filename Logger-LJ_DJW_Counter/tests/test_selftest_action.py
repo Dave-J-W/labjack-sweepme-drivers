@@ -135,7 +135,9 @@ class FakePWMDevice:
         ticks_per_scan = 40e6 / self.actual_rate
         data = []
         for _ in range(self.scans_per_read):
-            data += [int(self._count) % 65536, int(self._count) // 65536 % 65536,
+            # leading 0 is the CIO_STATE guard channel; see t7_stream.GUARD_CHANNEL
+            data += [0,
+                     int(self._count) % 65536, int(self._count) // 65536 % 65536,
                      int(self._ticks) % 65536, int(self._ticks) // 65536 % 65536]
             self._frac += per_scan
             whole = int(self._frac)

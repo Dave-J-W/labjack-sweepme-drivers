@@ -86,11 +86,17 @@ class FakeLJM:
         self.stopped += 1
 
 
+# a stand-in CIO_STATE reading: in range for a 4-bit port, and constant, so a
+# scan list read one channel out of step shows up as a flat line rather than a
+# plausible one.
+GUARD_SAMPLE = 5
+
+
 def build_buffer(counts, ticks):
-    """Interleave into the scan-list order [cnt_lsw, cnt_msw, tim_lsw, tim_msw]."""
+    """Interleave into scan-list order [guard, cnt_lsw, cnt_msw, tim_lsw, tim_msw]."""
     data = []
     for c, t in zip(counts, ticks):
-        data += [c % 65536, c // 65536, t % 65536, t // 65536]
+        data += [GUARD_SAMPLE, c % 65536, c // 65536, t % 65536, t // 65536]
     return data
 
 
@@ -116,10 +122,11 @@ check("full-scale wrap", ts.wrapped_delta(0, U32 - 1) == U32 - 1)
 
 print("\n[3] de-interleaving")
 buf = build_buffer([10, 20], [100, 200])
-chans = ts.deinterleave(buf, 4)
-check("four channels out", len(chans) == 4, len(chans))
-check("counter LSWs", chans[0] == [10, 20], chans[0])
-check("timer LSWs", chans[2] == [100, 200], chans[2])
+chans = ts.deinterleave(buf, 5)
+check("five channels out", len(chans) == 5, len(chans))
+check("guard first", chans[0] == [GUARD_SAMPLE, GUARD_SAMPLE], chans[0])
+check("counter LSWs", chans[1] == [10, 20], chans[1])
+check("timer LSWs", chans[3] == [100, 200], chans[3])
 try:
     ts.deinterleave([1, 2, 3], 4)
     check("ragged buffer rejected", False, "no exception")
@@ -320,11 +327,27 @@ check("clean buffer", ts.count_dummy_samples([1.0, 2.0]) == 0)
 
 print("\n[9] scan list order is load-bearing")
 names = ts.counter_scan_list(18)
-check("counter register first", names[0] == "DIO18_EF_READ_A", names[0])
-check("capture immediately after counter", names[1] == "STREAM_DATA_CAPTURE_16", names[1])
-check("core timer third", names[2] == "CORE_TIMER", names[2])
-check("capture immediately after timer", names[3] == "STREAM_DATA_CAPTURE_16", names[3])
-check("honours a different pin", ts.counter_scan_list(16)[0] == "DIO16_EF_READ_A")
+check("guard channel first", names[0] == ts.GUARD_CHANNEL, names[0])
+check("counter register second", names[1] == "DIO18_EF_READ_A", names[1])
+check("capture immediately after counter", names[2] == "STREAM_DATA_CAPTURE_16", names[2])
+check("core timer fourth", names[3] == "CORE_TIMER", names[3])
+check("capture immediately after timer", names[4] == "STREAM_DATA_CAPTURE_16", names[4])
+check("honours a different pin", ts.counter_scan_list(16)[1] == "DIO16_EF_READ_A")
+check("one channel per scan slot", len(names) == ts.StreamCounter.N_CHANNELS, len(names))
+
+# The guard is the whole point of LJM error 1320: it must be a register LabJack
+# certifies can never return 0xFFFF. Anything else and LJM either refuses the
+# stream or mislocates the dummy scans it inserts after an overflow.
+NEVER_FFFF = {"FIO_STATE", "EIO_STATE", "CIO_STATE", "MIO_STATE",
+              "EIO_CIO_STATE", "CIO_MIO_STATE"}
+check("guard can never read 0xFFFF",
+      ts.GUARD_CHANNEL in NEVER_FFFF or ts.GUARD_CHANNEL.startswith("AIN"),
+      ts.GUARD_CHANNEL)
+check("no 0xFFFF-capable register leads the scan list",
+      not (names[0].startswith("DIO") and "_EF_READ" in names[0])
+      and names[0] not in ("CORE_TIMER", "STREAM_DATA_CAPTURE_16",
+                           "FIO_EIO_STATE"),
+      names[0])
 
 print("\n[10] counter configuration: clock preamble first, then disable/index/enable")
 fake = FakeLJM()
@@ -386,7 +409,7 @@ actual = sc.start()
 check("returns actual, not requested", actual == 999.9, actual)
 check("requested rate was passed through", fake.started["rate"] == 1000.0, fake.started["rate"])
 check("scans_per_gate from actual rate", sc.scans_per_gate == 100, sc.scans_per_gate)
-check("four addresses streamed", fake.started["n_addr"] == 4, fake.started["n_addr"])
+check("five addresses streamed", fake.started["n_addr"] == 5, fake.started["n_addr"])
 
 print("\n[16] falls back to the register when eStreamStart reports nothing")
 class ZeroRate(FakeLJM):
