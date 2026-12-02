@@ -321,7 +321,7 @@ nothing connected**. Sections, in order:
 | device and firmware | below 1.0071 the timer registers cannot be streamed at all |
 | state found on entry | Clock0 enabled is the T7 factory default and blocks **both** CIO0 and CIO1 — reported, not silently fixed, because it explains any past zero-count run |
 | clock preamble takes effect | the preamble wrote but the register did not clear |
-| counter enable and stream start | usually a clock conflict: the enable write succeeds and the counter sits at zero, which is what the read-back catches |
+| counter enable and stream start | two causes, told apart by the error text. **A clock conflict**: the enable write succeeds and the counter sits at zero, which is what the read-back catches. **LJM error 1320, `LJME_DIGITAL_AUTO_RECOVERY_ERROR_DETECTED`**: LJM refuses the scan list because its first channel can return `0xFFFF`, so it would have nowhere safe to mark a buffer overrun. A code fault — the list must lead with `t7_stream.GUARD_CHANNEL`. See below |
 | timebase | `CORE_TIMER` vs the host clock. Bounds the crystal rather than measuring it, but a core/1 vs core/2 mix-up shows as 100 % |
 | 32-bit reconstruction | `STREAM_DATA_CAPTURE_16` misplaced — the reconstructed timer is then wrong by a factor of thousands, not a percent |
 | gate length | the scan clock and `CORE_TIMER` disagree by more than 1e-4, i.e. the `TIMING_FAULT` rule firing for real |
@@ -332,6 +332,38 @@ nothing connected**. Sections, in order:
 The quiescent rate is the one to read before going further: anything it sees adds
 to every loopback count in tiers 2 and 3, so the report says to disconnect the
 PMT if it is high.
+
+#### LJM error 1320 at stream start
+
+Found by tier 1 on 2026-12-02 — T7 SN470029281, firmware 1.0299, USB — and the
+first thing this suite caught that the host tests could not have. The device was
+clean: all three clocks disabled, neither counter enabled, every check above the
+stream-start line passing. `eStreamStart` refused anyway.
+
+LJM inspects **the first channel of the scan list only** to find where a scan
+buffer overrun happened, because that is where the firmware writes its `0xFFFF`
+gap marker. If that channel can itself return `0xFFFF`, LJM cannot tell a gap
+from data and declines. Every register this driver wants — `DIO#_EF_READ_A`,
+`CORE_TIMER`, `STREAM_DATA_CAPTURE_16` — is on LabJack's can-return-`0xFFFF`
+list; the analogue inputs and the `*_STATE` registers are the ones that cannot.
+The scan list now leads with `CIO_STATE`, which is discarded on arrival.
+
+Two things about this are worth remembering rather than just the fix:
+
+- **LabJack documents 1320 as an `eStreamRead` error.** On this LJM it arrives
+  from `eStreamStart`, before a single scan exists. If you are matching a
+  symptom against their page, the function name will not match.
+- **The suppression config is not the fix.**
+  `LJM_STREAM_DIGITAL_AUTO_RECOVERY_ERROR_DETECTION_DISABLED` removes the
+  refusal and leaves the hazard: LJM still uses channel 0 to place its dummy
+  scans, so after a real overrun they land at the wrong offset and move a gate
+  boundary with nothing said. Tier 1's own `sustained read` check counts `-9999`
+  sentinels and would be reading them in the wrong places.
+
+The host suite cannot reach this — a fake LJM accepts any scan list you hand it.
+What it can do is hold the shape: `test_t7_stream.py` block `[9]` asserts the
+guard leads, that it is a register certified never to return `0xFFFF`, and that
+no `0xFFFF`-capable register can take the lead again.
 
 ## Step 5 — tier 2: `run_self_test_loopback`, ~5 s, one jumper
 

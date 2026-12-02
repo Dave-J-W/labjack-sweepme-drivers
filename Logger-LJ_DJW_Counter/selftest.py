@@ -416,10 +416,16 @@ def _tier1_stream_start(device, report):
         counter = _open_stream(device, REFERENCE_GATE_S)
     except Exception as exc:  # noqa: BLE001 - this is the finding, not a crash
         report.check(False, "the counter enabled and the stream started (%s)" % exc)
-        report.note("Nothing below this can run. A failure here is usually a clock "
-                    "conflict -- the enable write succeeds and the counter stays at "
-                    "zero, which is exactly what configure_counter()'s read-back "
-                    "catches.")
+        report.note("Nothing below this can run. Two causes account for almost "
+                    "every failure here, and the error text tells them apart. A "
+                    "clock conflict: the enable write succeeds and the counter "
+                    "stays at zero, which is what configure_counter()'s read-back "
+                    "catches -- check the clock preamble section above, since a "
+                    "clock left enabled blocks the counter pin. LJM error 1320, "
+                    "LJME_DIGITAL_AUTO_RECOVERY_ERROR_DETECTED: LJM is refusing "
+                    "the scan list because its first channel can return 0xFFFF. "
+                    "That one is a code fault, not a wiring one -- the list must "
+                    "lead with t7_stream.GUARD_CHANNEL.")
         return None
 
     report.check(True, "counter enabled on DIO%d and read back" % spec["counter_dio"])

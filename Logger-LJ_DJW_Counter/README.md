@@ -99,6 +99,53 @@ the measurement, and nothing is ever reset so there is no blind window. `dt_s` c
 scan clock, with `CORE_TIMER` kept as an independent check on it. Rationale and register-level detail
 in [docs/](../docs/).
 
+### The scan list, and why it leads with a channel we throw away
+
+```text
+CIO_STATE                 # guard: discarded on arrival
+DIO16_EF_READ_A           # LSW of the 32-bit count   (DIO17 on channel B)
+STREAM_DATA_CAPTURE_16    # MSW of the register above
+CORE_TIMER                # LSW of the 32-bit 40 MHz ramp
+STREAM_DATA_CAPTURE_16    # MSW of CORE_TIMER
+```
+
+Five channels at 1000 scans/s is 5 ksamples/s, 5 % of the T7's 100 ksample/s
+budget.
+
+Two separate ordering rules apply, and both are load-bearing:
+
+**`STREAM_DATA_CAPTURE_16` must immediately follow each 32-bit register.** A
+streamed 32-bit register returns only its low half; the high half is latched
+into the capture register, so the capture register has to be read while that
+latch still holds. Misplace it and the reconstructed value is wrong by a factor
+of thousands rather than a percent — which is what tier 1's `CORE_TIMER` check
+is for.
+
+**The first channel must be one that can never return `0xFFFF`.** When the
+device's scan buffer overruns, the firmware marks the gap with `0xFFFF` and LJM
+inspects *the first channel only* to find where the gap is, so it can insert
+dummy scans there. LabJack divides the registers into those that can never
+return `0xFFFF` — the analogue inputs and the `*_STATE` registers — and those
+that can: `DIO#_EF_READ_A`, `CORE_TIMER` and `STREAM_DATA_CAPTURE_16`. That
+second list is every channel this driver actually wants.
+
+The driver originally led with `DIO16_EF_READ_A`, which is the pathological
+case rather than a corner one: a free-running 32-bit counter's low half passes
+through `0xFFFF` once every 65536 counts. On 2 December 2026, on T7 SN470029281
+at firmware 1.0299 over USB, LJM refused the stream outright at `eStreamStart`
+with error 1320, `LJME_DIGITAL_AUTO_RECOVERY_ERROR_DETECTED` — from a clean
+device, with all three clocks disabled and neither counter enabled, so none of
+the usual suspects applied. LabJack's own documentation describes 1320 as an
+`eStreamRead` error; on this LJM it arrives at start, before a single scan.
+
+`CIO_STATE` is on the never-`0xFFFF` list, costs one 16-bit sample per scan, and
+is discarded the moment it arrives. The alternative fix, setting
+`LJM_STREAM_DIGITAL_AUTO_RECOVERY_ERROR_DETECTION_DISABLED`, is deliberately not
+used: it suppresses the refusal without removing the hazard, leaving LJM free to
+place dummy scans in the wrong position after a real overrun. A dummy scan in
+the wrong position moves a gate boundary silently, and silently is the one way
+this driver is not allowed to be wrong.
+
 Five modules do the work:
 
 | Module | Contents |

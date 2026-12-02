@@ -57,7 +57,7 @@ for n in [1e4,1e5,1e6]:
 
 print("\nWhat the LabJack does NOT limit:")
 print(f"  - CPU per edge: zero. Hardware counter, unlike the interrupt counter's 70k/20k edges/s.")
-print(f"  - Stream load: 4 samples/scan at 1 kHz = 4 ksamples/s of a 100 ksamples/s budget.")
+print(f"  - Stream load: 5 samples/scan at 1 kHz = 5 ksamples/s of a 100 ksamples/s budget.")
 print(f"  - 32-bit wrap: {2**32/1e6/60:.0f} min at 1 Mcps, {2**32/14.9e6/60:.1f} min at saturation;")
 print(f"    sampled every 1 ms, so the modulo is never ambiguous.")
 print(f"  - Counts per gate: 100k at 1 Mcps, exact in float64.")

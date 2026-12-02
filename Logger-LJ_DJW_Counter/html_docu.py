@@ -78,7 +78,7 @@ html_driver_descript = f"""
     will not flag below 10 gates, because the relative error of a variance from K
     samples is sqrt(2/(K-1)), 71 % at K = 5. Do not average five gates and
     conclude the check passed.</li>
-    <li><b>Scan rate in Hz</b> - stream scan rate. 1000 Hz is 4 ksamples/s, 4 % of the
+    <li><b>Scan rate in Hz</b> - stream scan rate. 1000 Hz is 5 ksamples/s, 5 % of the
     T7's budget, and re-bins to any multiple of 1 ms afterwards. The rate the device
     actually achieves is read back and used. In simple mode this is what bounds
     how finely the counting time can be diced.</li>

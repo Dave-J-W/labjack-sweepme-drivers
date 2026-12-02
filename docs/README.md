@@ -302,8 +302,8 @@ recording because they are the things that get worried about first:
 - **CPU per edge: zero.** The high-speed counter is hardware. The 70 k / 20 k
   edges-per-second ceiling belongs to the *interrupt* counter (`DIO_EF_INDEX = 8`),
   which this design deliberately does not use.
-- **Stream load: irrelevant, and rate-independent.** Four samples per scan at
-  1 kHz is 4 ksamples/s of a 100 ksamples/s budget, and it does not scale with
+- **Stream load: irrelevant, and rate-independent.** Five samples per scan at
+  1 kHz is 5 ksamples/s of a 100 ksamples/s budget, and it does not scale with
   count rate at all.
 - **The 32-bit wrap is not a rate limit.** 72 min at 1 Mcps, 4.8 min even at the
   14.9 Mcps counter asymptote, sampled every 1 ms — the modular difference is

@@ -77,13 +77,29 @@ DIO18_EF_ENABLE   = 1
 STREAM_RESOLUTION_INDEX = 0
 STREAM_BUFFER_SIZE_BYTES = 32768        # T7 max; 16384 16-bit samples
 STREAM_CLOCK_SOURCE = 0                 # internal crystal
-scan list = [ DIO18_EF_READ_A,          # LSW of 32-bit count
+scan list = [ CIO_STATE,                # 0xFFFF guard -- MUST be first; discarded
+              DIO18_EF_READ_A,          # LSW of 32-bit count
               STREAM_DATA_CAPTURE_16,   # MSW of the preceding 32-bit register
               CORE_TIMER,               # 32-bit, 40 MHz  (= core clock / 2)
               STREAM_DATA_CAPTURE_16 ]  # MSW of CORE_TIMER
-ScanRate  = 1000.0   # Hz  -> 4000 samples/s = 4 % of the T7's 100 ksample/s budget
+ScanRate  = 1000.0   # Hz  -> 5000 samples/s = 5 % of the T7's 100 ksample/s budget
 ScansPerRead = 100   # one 0.1 s gate per read; or 1000 for lower call overhead
 ```
+
+**The leading guard channel.** The `CIO_STATE` entry was not in this spec as
+first written, and the stream will not start without it. When the device scan
+buffer overruns, the firmware marks the gap with `0xFFFF` and LJM inspects *the
+first channel only* to locate it. `DIO#_EF_READ_A`, `CORE_TIMER` and
+`STREAM_DATA_CAPTURE_16` can all return `0xFFFF`; the analogue inputs and the
+`*_STATE` registers cannot. Leading with a free-running counter's low half is
+the worst case available, since it crosses `0xFFFF` every 65536 counts.
+Measured 2026-12-02 on T7 SN470029281, firmware 1.0299, USB: `eStreamStart`
+refused with error 1320, `LJME_DIGITAL_AUTO_RECOVERY_ERROR_DETECTED`, from a
+clean device with all clocks disabled. Do not reach for
+`LJM_STREAM_DIGITAL_AUTO_RECOVERY_ERROR_DETECTION_DISABLED` instead — it
+suppresses the refusal, not the hazard, and lets LJM insert dummy scans at the
+wrong offset, which moves a gate boundary with no diagnostic.
+Source: <https://support.labjack.com/docs/ljm-stream-configs>
 
 **32-bit registers in stream.** A streamed 32-bit register returns only its lower 16 bits;
 the upper 16 are latched into `STREAM_DATA_CAPTURE_16`, which must appear in the scan list
@@ -101,7 +117,8 @@ land exactly. Still, **always use the actual scan rate returned by `eStreamStart
 **Why 1 kHz rather than 10 Hz.** Same measurement, but you can re-bin to any multiple of
 1 ms after the fact, you get intra-gate diagnostics (drift, light-source flicker, arcing),
 and you stay far from the 0.0157 Hz minimum scan rate and its packet-timeout quirks. Cost is
-4 ksamples/s of a 100 ksample/s budget.
+5 ksamples/s of a 100 ksample/s budget (four data channels plus the leading
+0xFFFF guard -- see the scan list above).
 
 #### Gate extraction
 
@@ -543,8 +560,9 @@ Note `σ = n/√N_raw`, not `√N_corrected`.
   edges at 20 k/s during stream.
 * Streaming takes exclusive control of the analog subsystem: analog inputs cannot be read
   via command-response while a stream runs. If the sweep also needs an AIN, put it in the
-  same scan list.
-* Prefer Ethernet over USB for large `ScansPerRead`; USB is fine at 4 ksamples/s.
+  same scan list — and note that an AIN is itself a legal guard channel, so one
+  added at the head of the list replaces `CIO_STATE` rather than adding to it.
+* Prefer Ethernet over USB for large `ScansPerRead`; USB is fine at 5 ksamples/s.
 * Set `DIO18_EF_INDEX = 7` only while `DIO18_EF_ENABLE = 0`; changing the index of an enabled
   DIO_EF throws an error.
 
